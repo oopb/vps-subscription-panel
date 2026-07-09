@@ -201,11 +201,18 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
     const tableTitle = typeof body.tableTitle === "string" ? body.tableTitle : DEFAULT_TABLE_TITLE;
     const text = typeof body.text === "string" ? body.text : "";
     const table = normalizeDisplayTable(body.table);
+    const subscriptionLinkPrefix = typeof body.subscriptionLinkPrefix === "string" ? body.subscriptionLinkPrefix.trim() : "";
+    const showGenerateButton = body.showGenerateButton === undefined ? true : boolField(body.showGenerateButton);
+    const showSubscriptionLinkButton =
+      body.showSubscriptionLinkButton === undefined ? true : boolField(body.showSubscriptionLinkButton);
     await setSetting(env, "node_display_text_title", textTitle);
     await setSetting(env, "node_display_table_title", tableTitle);
     await setSetting(env, "node_display_text", text);
     await setSetting(env, "node_display_table", JSON.stringify(table));
     await setSetting(env, "shadowrocket_use_base64", boolField(body.shadowrocketUseBase64) ? "true" : "false");
+    await setSetting(env, "home_subscription_link_prefix", subscriptionLinkPrefix);
+    await setSetting(env, "home_show_generate_button", showGenerateButton ? "true" : "false");
+    await setSetting(env, "home_show_subscription_link_button", showSubscriptionLinkButton ? "true" : "false");
     return jsonResponse(await getDisplayContent(env));
   }
 
@@ -474,12 +481,18 @@ async function getDisplayContent(
   text: string;
   table: DisplayTable;
   shadowrocketUseBase64: boolean;
+  subscriptionLinkPrefix: string;
+  showGenerateButton: boolean;
+  showSubscriptionLinkButton: boolean;
 }> {
   const textTitle = await getSetting(env, "node_display_text_title", DEFAULT_TEXT_TITLE);
   const tableTitle = await getSetting(env, "node_display_table_title", DEFAULT_TABLE_TITLE);
   const text = await getSetting(env, "node_display_text", "");
   const tableRaw = await getSetting(env, "node_display_table", JSON.stringify(DEFAULT_TABLE));
   const shadowrocketUseBase64 = (await getSetting(env, "shadowrocket_use_base64", "false")) === "true";
+  const subscriptionLinkPrefix = await getSetting(env, "home_subscription_link_prefix", "");
+  const showGenerateButton = (await getSetting(env, "home_show_generate_button", "true")) === "true";
+  const showSubscriptionLinkButton = (await getSetting(env, "home_show_subscription_link_button", "true")) === "true";
   let table = DEFAULT_TABLE;
   try {
     table = normalizeDisplayTable(JSON.parse(tableRaw));
@@ -492,6 +505,9 @@ async function getDisplayContent(
     text,
     table,
     shadowrocketUseBase64,
+    subscriptionLinkPrefix,
+    showGenerateButton,
+    showSubscriptionLinkButton,
   };
 }
 
@@ -2003,7 +2019,10 @@ const APP_HTML = String.raw`<!doctype html>
         contentTableTitle: "节点表格",
         contentText: "",
         contentTable: { columns: [], rows: [] },
-        shadowrocketUseBase64: false
+        shadowrocketUseBase64: false,
+        subscriptionLinkPrefix: "",
+        showGenerateButton: true,
+        showSubscriptionLinkButton: true
       }
     };
 
@@ -2274,15 +2293,25 @@ const APP_HTML = String.raw`<!doctype html>
     }
 
     function renderGenerateTab() {
+      var content = state.content || {};
+      var showGenerateButton = content.showGenerateButton !== false;
+      var showSubscriptionLinkButton = content.showSubscriptionLinkButton !== false;
+      var homeButtons = [];
+      if (showGenerateButton) {
+        homeButtons.push('<button id="generateBtn" class="primary">生成订阅文件</button>');
+      }
+      if (showSubscriptionLinkButton) {
+        homeButtons.push('<button id="subscriptionLinkBtn" class="' + (showGenerateButton ? "" : "primary") + '">订阅链接</button>');
+      }
       var sources = state.sources.map(function(item) {
         return '<tr><td>' + esc(item.name) + '</td><td>' + (item.ok ? '<span class="ok">成功</span>' : '<span class="error">失败</span>') + '</td><td>' + esc(item.nodes) + '</td><td>' + esc(item.error || "") + '</td></tr>';
       }).join("");
       var sourceHead = '<tr><th>名称</th><th>状态</th><th>节点数</th><th>错误</th></tr>';
       return [
         '<section class="panel">',
-        '<h2>生成订阅</h2>',
+        '<h2>订阅</h2>',
         '<div class="actions">',
-        '<button id="generateBtn" class="primary">生成订阅文件</button>',
+        homeButtons.length ? homeButtons.join("") : '<span class="message">暂无可用操作。</span>',
         state.yaml ? '<button id="downloadBtn">下载 YAML</button><button id="copyBtn">复制 YAML</button><button id="copyShadowrocketBtn">复制小火箭文本</button>' : '',
         '</div>',
         '</section>',
@@ -2357,6 +2386,14 @@ const APP_HTML = String.raw`<!doctype html>
         '<section class="panel">',
         '<h2>小火箭输出</h2>',
         '<label><span><input id="shadowrocketUseBase64" class="inline-check" type="checkbox" ' + (state.admin.shadowrocketUseBase64 ? "checked" : "") + '>使用 Base64 编码生成二维码和复制文本</span></label>',
+        '</section>',
+        '<section class="panel">',
+        '<h2>主页按钮</h2>',
+        '<div class="grid">',
+        '<label>订阅链接前缀<input id="subscriptionLinkPrefix" placeholder="https://example.com/sub/" value="' + esc(state.admin.subscriptionLinkPrefix) + '"></label>',
+        '<label>显示生成订阅按钮 <span><input id="showGenerateButton" class="inline-check" type="checkbox" ' + (state.admin.showGenerateButton ? "checked" : "") + '>是</span></label>',
+        '<label>显示订阅链接按钮 <span><input id="showSubscriptionLinkButton" class="inline-check" type="checkbox" ' + (state.admin.showSubscriptionLinkButton ? "checked" : "") + '>是</span></label>',
+        '</div>',
         '</section>',
         '<section class="panel">',
         '<h2>文字区域</h2>',
@@ -2482,6 +2519,8 @@ const APP_HTML = String.raw`<!doctype html>
 
       var generateBtn = document.getElementById("generateBtn");
       if (generateBtn) generateBtn.addEventListener("click", generateSubscription);
+      var subscriptionLinkBtn = document.getElementById("subscriptionLinkBtn");
+      if (subscriptionLinkBtn) subscriptionLinkBtn.addEventListener("click", openSubscriptionLink);
       var downloadBtn = document.getElementById("downloadBtn");
       if (downloadBtn) downloadBtn.addEventListener("click", downloadYaml);
       var copyBtn = document.getElementById("copyBtn");
@@ -2507,6 +2546,9 @@ const APP_HTML = String.raw`<!doctype html>
       state.admin.contentText = content.text;
       state.admin.contentTable = content.table;
       state.admin.shadowrocketUseBase64 = !!content.shadowrocketUseBase64;
+      state.admin.subscriptionLinkPrefix = content.subscriptionLinkPrefix || "";
+      state.admin.showGenerateButton = content.showGenerateButton !== false;
+      state.admin.showSubscriptionLinkButton = content.showSubscriptionLinkButton !== false;
       state.admin.mappingText = JSON.stringify(mapping.mapping, null, 2);
       state.admin.prefixes = prefixes.prefixes;
     }
@@ -2515,6 +2557,23 @@ const APP_HTML = String.raw`<!doctype html>
       var data = await api("/api/me");
       state.user = data.user;
       state.content = data.content;
+    }
+
+    function openSubscriptionLink() {
+      var prefix = state.content && state.content.subscriptionLinkPrefix ? state.content.subscriptionLinkPrefix : "";
+      if (!prefix) {
+        state.error = "管理员尚未配置订阅链接前缀。";
+        state.message = "";
+        render();
+        return;
+      }
+      var username = state.user.subscriptionUsername || state.user.username;
+      window.location.href = buildUserSubscriptionLink(prefix, username);
+    }
+
+    function buildUserSubscriptionLink(prefix, username) {
+      var encoded = encodeURIComponent(username || "");
+      return prefix.indexOf("{username}") >= 0 ? prefix.replaceAll("{username}", encoded) : prefix + encoded;
     }
 
     async function generateSubscription() {
@@ -2766,7 +2825,10 @@ const APP_HTML = String.raw`<!doctype html>
               tableTitle: state.admin.contentTableTitle,
               text: document.getElementById("contentText").value,
               table: state.admin.contentTable,
-              shadowrocketUseBase64: state.admin.shadowrocketUseBase64
+              shadowrocketUseBase64: state.admin.shadowrocketUseBase64,
+              subscriptionLinkPrefix: state.admin.subscriptionLinkPrefix,
+              showGenerateButton: state.admin.showGenerateButton,
+              showSubscriptionLinkButton: state.admin.showSubscriptionLinkButton
             })
           });
           state.content = data;
@@ -2775,6 +2837,9 @@ const APP_HTML = String.raw`<!doctype html>
           state.admin.contentText = data.text;
           state.admin.contentTable = data.table;
           state.admin.shadowrocketUseBase64 = !!data.shadowrocketUseBase64;
+          state.admin.subscriptionLinkPrefix = data.subscriptionLinkPrefix || "";
+          state.admin.showGenerateButton = data.showGenerateButton !== false;
+          state.admin.showSubscriptionLinkButton = data.showSubscriptionLinkButton !== false;
           state.message = "展示内容已保存。";
           render();
         } catch (error) {
@@ -2820,6 +2885,12 @@ const APP_HTML = String.raw`<!doctype html>
       if (text) state.admin.contentText = text.value;
       var useBase64 = document.getElementById("shadowrocketUseBase64");
       if (useBase64) state.admin.shadowrocketUseBase64 = useBase64.checked;
+      var subscriptionLinkPrefix = document.getElementById("subscriptionLinkPrefix");
+      if (subscriptionLinkPrefix) state.admin.subscriptionLinkPrefix = subscriptionLinkPrefix.value;
+      var showGenerateButton = document.getElementById("showGenerateButton");
+      if (showGenerateButton) state.admin.showGenerateButton = showGenerateButton.checked;
+      var showSubscriptionLinkButton = document.getElementById("showSubscriptionLinkButton");
+      if (showSubscriptionLinkButton) state.admin.showSubscriptionLinkButton = showSubscriptionLinkButton.checked;
       document.querySelectorAll(".col-name").forEach(function(input) {
         state.admin.contentTable.columns[Number(input.getAttribute("data-col"))] = input.value;
       });
