@@ -9,4 +9,4 @@ rules = [
 [[d1_databases]]
 binding = "DB"
 database_name = "vps_subscription_db"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "6191eff0-258b-4ce3-9bde-1cb64643c63e"
