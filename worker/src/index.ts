@@ -291,7 +291,9 @@ async function login(request: Request, env: Env): Promise<Response> {
   const body = await readJson<Record<string, unknown>>(request);
   const username = stringField(body.username, "用户名");
   const password = stringField(body.password, "密码");
-  const row = await env.DB.prepare("SELECT * FROM users WHERE username = ?").bind(username).first<UserRecord & { password_hash: string }>();
+  const row = await env.DB.prepare(
+    "SELECT users.*, (SELECT value FROM settings WHERE key = 'home_subscription_link_prefix') AS home_prefix FROM users WHERE username = ?",
+  ).bind(username).first<UserRecord & { password_hash: string; home_prefix: string | null }>();
 
   if (!row || row.is_active !== 1 || !(await verifyPassword(password, row.password_hash))) {
     throw new HttpError(401, "用户名或密码不正确");
@@ -307,7 +309,7 @@ async function login(request: Request, env: Env): Promise<Response> {
 
   const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
   const cookie = `${SESSION_COOKIE}=${encodeURIComponent(token)}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${SESSION_SECONDS}${secure}`;
-  return jsonResponse({ user: toSessionUser(row) }, 200, { "set-cookie": cookie });
+  return jsonResponse({ user: toSessionUser(row), subscriptionLinkPrefix: row.home_prefix ?? "" }, 200, { "set-cookie": cookie });
 }
 
 async function logout(request: Request, env: Env): Promise<Response> {
