@@ -5,7 +5,7 @@
 ## 功能结构
 
 - 前端位于 `web/`，通过 Workers Static Assets 分发，不需要独立 Pages 或前端构建。
-- D1 保存用户、登录会话、展示文字、展示表格、IPv6 映射、VPS 订阅前缀。
+- D1 保存用户、登录会话、展示文字、展示表格及首页订阅链接前缀。
 - `ADMIN_USERNAME` 和 `ADMIN_PASSWORD` 只用于首次创建管理员：当 D1 里没有任何用户时，首次登录请求会自动创建第一个管理员。
 - 订阅链接生成规则：如果前缀里包含 `{username}`，会替换成用户的订阅用户名；否则使用 `前缀 + 订阅用户名`。
 
@@ -94,8 +94,7 @@ npm run db:migrate
 
 - `users`：用户和管理员账号
 - `sessions`：登录会话
-- `settings`：展示文字、展示表格、IPv6 映射
-- `subscription_prefixes`：订阅链接前缀
+- `settings`：展示文字、展示表格、首页订阅链接前缀
 
 ## 6. 本地运行
 
@@ -130,7 +129,7 @@ npm run deploy
 3. 编辑节点说明和表格后保存。
 4. 普通用户登录后，首页固定显示一个“订阅链接”入口。
 
-旧的 IPv6 映射、订阅前缀表、生成接口及开关配置仍保留在数据库中，兼容旧客户端和回滚。新版页面不会使用这些开关，也不会请求旧订阅生成接口。
+旧生成接口、IPv6 映射管理、旧订阅前缀管理、二维码和模板已删除。仅保留首页订阅链接前缀及当前面板功能。
 
 ## 9. 订阅前缀示例
 
@@ -158,9 +157,9 @@ https://example.com/api/sub?user={username}
 https://example.com/api/sub?user=alice
 ```
 
-## 10. 模板
+## 10. 旧功能清理
 
-Worker 使用 `template.yaml` 作为 Clash/Mihomo 模板。它来自根目录的 `example.yaml`，部署时会一起打包。需要调整规则、DNS、proxy-groups 时，编辑 `worker/template.yaml`。
+不再提供旧版 YAML 生成、二维码或 IPv6 扩展接口。
 
 ## 11. 已部署用户的无损升级
 
@@ -175,10 +174,14 @@ npm run check:frontend
 npm test
 npm run check:deploy
 npm run deploy
-````
+```
 
-升级不包含数据库迁移。建议部署前在 D1 控制台确认 Time Travel 恢复点，或者导出备份到受保护的本地路径。备份可能含密码哈希、会话与订阅配置，不得上传 GitHub。
+升级无需执行数据库迁移即可使用。建议部署前在 D1 控制台确认 Time Travel 恢复点，或者导出备份到受保护的本地路径。备份可能含密码哈希、会话与订阅配置，不得上传 GitHub。
 
 若使用 Cloudflare Git 集成，根目录保持 worker，部署命令保持 npm run deploy（或 npx wrangler deploy）。新版使用 wrangler.toml 的 [assets] 配置，不能仅复制 index.ts 到在线编辑器而遗漏 web/。
 
-部署后确认原账户可登录、首页仅有订阅链接按钮、订阅链接前缀与原值相同、节点展示和用户管理正常。若需回滚，回滚 Worker 版本即可；旧表和配置未被删除。动态接口仍为 no-store，静态资源由 Cloudflare 分发。
+部署后确认原账户可登录、首页仅有订阅链接按钮、订阅链接前缀与原值相同、节点展示和用户管理正常。若尚未执行下方可选清理迁移，回滚 Worker 版本即可。动态接口仍为 no-store，静态资源由 Cloudflare 分发。
+
+## 12. 可选：彻底删除旧功能数据库记录
+
+新版代码不读取旧表和开关。确认不再需要旧版生成 API、已备份 D1 后，可执行 `npm run db:migrate` 应用 0002_remove_legacy.sql。该迁移仅删除旧 subscription_prefixes 表及四个弃用 settings 项，保留 users、sessions、节点说明、表格和首页订阅前缀。执行前确认备份；迁移后回滚旧 Worker 需要同时恢复旧数据。正常部署不自动执行此迁移。

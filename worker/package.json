@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "build:vps": "esbuild src/node-server.ts --bundle --platform=node --format=esm --target=node20 --external:better-sqlite3 --loader:.yaml=text --loader:.sql=text --outfile=dist-node/server.js",
+    "build:vps": "esbuild src/node-server.ts --bundle --platform=node --format=esm --target=node20 --external:better-sqlite3 --loader:.sql=text --outfile=dist-node/server.js",
     "start:vps": "node dist-node/server.js",
     "db:migrate:local": "wrangler d1 migrations apply vps_subscription_db --local",
     "db:migrate": "wrangler d1 migrations apply vps_subscription_db --remote",
@@ -25,7 +25,6 @@
   },
   "dependencies": {
     "better-sqlite3": "^12.10.1",
-    "esbuild": "^0.28.1",
-    "qrcode-generator": "^2.0.4"
+    "esbuild": "^0.28.1"
   }
 }

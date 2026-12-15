@@ -125,4 +125,4 @@ sudo systemctl restart vps-subscription-panel
 
 管理员登录后，在“展示内容 → 主页按钮”填写用户实际可访问的订阅前缀。新版首页直接打开用户专属的上游链接，因此不能使用仅服务器本身可访问的 localhost 地址。
 
-部署时保留原有 SQLite 文件和 DB_PATH，且 WorkingDirectory 为 worker 目录；静态资源默认来自 ./web，也可用 WEB_ROOT 指定绝对路径。不需要数据库迁移。
+部署时保留原有 SQLite 文件和 DB_PATH，且 WorkingDirectory 为 worker 目录；静态资源默认来自 ./web，也可用 WEB_ROOT 指定绝对路径。不需要数据库迁移。旧订阅生成相关记录不再使用；如确需物理删除，备份 SQLite 后手动执行 migrations/0002_remove_legacy.sql。

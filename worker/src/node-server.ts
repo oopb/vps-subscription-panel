@@ -4,7 +4,7 @@ import { mkdirSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import worker from "./index";
-import migrationSql from "../migrations/0001_schema.sql";
+import migrationSql from "./schema.sql";
 
 type QueryValue = string | number | boolean | null;
 

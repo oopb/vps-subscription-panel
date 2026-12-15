@@ -65,13 +65,13 @@ const paths={nodes:"/api/nodes",users:"/api/admin/users",content:"/api/admin/con
 async function openPage(page){
   if(savingEpoch===epoch){notice("正在保存，请稍候");return}
   if(!tabs.some(t=>t.id===page&&(!t.admin||state.user.isAdmin)))return;
-  state.page=page;const nav=++navigation, generation=epoch;notice();updateNav();showPage();
+  state.page=page;const nav=++navigation, generation=epoch;notice();showPage();window.scrollTo({top:0,behavior:"auto"});
   if(!paths[page]||state[page]!==null)return;
   try{
     if(!pending.has(page)){const p=api(paths[page]);pending.set(page,p);p.finally(()=>{if(pending.get(page)===p)pending.delete(page)}).catch(()=>{})}
     const data=await pending.get(page);if(generation!==epoch)return;
     state[page]=page==="users"?data.users:data;
-    if(page==="content"){state.draft=structuredClone(data);state.dirty=false}
+    if(page==="content"&&!state.dirty){state.draft=structuredClone(data);state.dirty=false}
     if(nav===navigation&&state.page===page)showPage();
   }catch(error){if(generation===epoch&&nav===navigation){handleError(error,generation);if(state.user&&state.page===page){document.getElementById("view").innerHTML=heading(tabs.find(t=>t.id===page).label,"暂时无法加载数据")+'<div class="card"><button id="retry">重试</button></div>';document.getElementById("retry").onclick=()=>openPage(page)}}}
 }
@@ -86,7 +86,7 @@ function showPage(){
 function readonlyTable(table){
   const cols=table?.columns||[],rows=table?.rows||[];
   if(!rows.length)return '<div class="empty">暂无节点信息</div>';
-  return '<div class="table-wrap"><table><thead><tr><th>节点</th>'+cols.map(c=>'<th>'+esc(c)+'</th>').join("")+'</tr></thead><tbody>'+rows.map(row=>'<tr><td>'+esc(row.name)+'</td>'+cols.map((_,i)=>'<td>'+esc(row.cells?.[i]||"")+'</td>').join("")+'</tr>').join("")+'</tbody></table></div>'
+  return '<div class="table-wrap" tabindex="0" aria-label="节点信息表"><table><thead><tr><th>节点</th>'+cols.map(c=>'<th>'+esc(c)+'</th>').join("")+'</tr></thead><tbody>'+rows.map(row=>'<tr><td>'+esc(row.name)+'</td>'+cols.map((_,i)=>'<td>'+esc(row.cells?.[i]||"")+'</td>').join("")+'</tr>').join("")+'</tbody></table></div>'
 }
 function renderUsers(view){
   view.innerHTML=heading("用户管理","管理登录账号、订阅用户名及访问权限。")+'<section class="card"><div class="card-head"><h2>用户列表 <small>（'+state.users.length+'）</small></h2><div class="actions"><input class="search" id="search" placeholder="搜索用户名" aria-label="搜索用户名" value="'+esc(state.search)+'"><button id="new-user" class="primary">＋ 新建用户</button></div></div><div id="users-table"></div></section><dialog id="user-dialog"></dialog>';
@@ -125,7 +125,7 @@ function editUser(user){
 }
 function renderContent(view){
   const d=state.draft;
-  view.innerHTML=heading("展示内容","配置首页订阅入口、节点说明与展示表格。")+'<section class="card stack"><h2>主页按钮</h2><label>订阅链接前缀<input id="prefix" type="text" inputmode="url" placeholder="https://example.com/sub/" value="'+esc(d.subscriptionLinkPrefix||"")+'"></label><small>支持直接拼接订阅用户名，也支持 {username} 占位符。首页仅提供一个订阅入口。</small></section><section class="card stack"><h2>节点说明</h2><label>展示标题<input id="text-title" value="'+esc(d.textTitle||"")+'"></label><div class="actions"><button id="image-url">插入图片链接</button><button id="image-upload">上传小图片</button><input id="image-file" class="hidden" type="file" accept="image/png,image/jpeg,image/gif,image/webp"></div><div class="editor-grid"><label>Markdown<textarea id="text" rows="10">'+esc(d.text||"")+'</textarea></label><div class="stack"><h3>实时预览</h3><div class="preview markdown" id="preview"></div></div></div><small>建议使用外部图片地址；内嵌图片受 D1 容量限制。</small></section><section class="card stack"><h2>节点表格</h2><label>展示标题<input id="table-title" value="'+esc(d.tableTitle||"")+'"></label><div id="editable"></div><div class="actions"><button id="add-row">＋ 添加行</button><button id="add-col">＋ 添加列</button></div></section><div class="actions"><button id="save-content" class="primary">保存展示内容</button><button id="discard">放弃更改</button><span id="dirty" class="muted"></span></div>';
+  view.innerHTML=heading("展示内容","配置首页订阅入口、节点说明与展示表格。")+'<section class="card stack"><h2>主页按钮</h2><label>订阅链接前缀<input id="prefix" type="text" inputmode="url" placeholder="https://example.com/sub/" value="'+esc(d.subscriptionLinkPrefix||"")+'"></label><small>支持直接拼接订阅用户名，也支持 {username} 占位符。首页仅提供一个订阅入口。</small></section><section class="card stack"><h2>节点说明</h2><label>展示标题<input id="text-title" value="'+esc(d.textTitle||"")+'"></label><div class="actions"><button id="image-url">插入图片链接</button><button id="image-upload">上传小图片</button><input id="image-file" class="hidden" type="file" accept="image/png,image/jpeg,image/gif,image/webp"></div><div class="editor-grid"><label>Markdown<textarea id="text" rows="10">'+esc(d.text||"")+'</textarea></label><div class="stack"><h3>实时预览</h3><div class="preview markdown" id="preview"></div></div></div><small>建议使用外部图片地址；内嵌图片受 D1 容量限制。</small></section><section class="card stack"><h2>节点表格</h2><label>展示标题<input id="table-title" value="'+esc(d.tableTitle||"")+'"></label><div id="editable"></div><small>宽表格可在表格内部左右滚动；长文本可在单元格中换行编辑。</small><div class="actions"><button id="add-row">＋ 添加行</button><button id="add-col">＋ 添加列</button></div></section><div class="actions savebar"><button id="save-content" class="primary">保存展示内容</button><button id="discard">放弃更改</button><span id="dirty" class="muted"></span></div>';
   const bind=(id,key)=>document.getElementById(id).oninput=e=>{d[key]=e.target.value;markDirty()};
   bind("prefix","subscriptionLinkPrefix");bind("text-title","textTitle");bind("table-title","tableTitle");
   const textarea=document.getElementById("text");let timer;
@@ -134,8 +134,8 @@ function renderContent(view){
   function insert(url,alt){if(!safeImageUrl(url))throw new Error("请输入有效的图片地址");const start=textarea.selectionStart,end=textarea.selectionEnd;textarea.setRangeText("\n!["+String(alt||"图片").replace(/[\r\n\]]/g," ")+"]("+url+")\n",start,end,"end");textarea.oninput();textarea.focus()}
   document.getElementById("image-url").onclick=()=>{const url=prompt("请输入图片 URL");if(url)try{insert(url.trim(),"图片")}catch(e){notice(e.message,true)}};
   const file=document.getElementById("image-file");document.getElementById("image-upload").onclick=()=>file.click();file.onchange=()=>{const f=file.files[0];if(!f)return;if(!["image/png","image/jpeg","image/gif","image/webp"].includes(f.type)||f.size>1024*1024){notice("请选择不超过 1 MiB 的 PNG/JPEG/GIF/WebP 图片",true);return}const reader=new FileReader(),generation=epoch,nav=navigation;reader.onload=()=>{if(generation!==epoch||nav!==navigation||state.draft!==d)return;try{insert(String(reader.result),f.name)}catch(e){notice(e.message,true)}};reader.onerror=()=>{if(generation===epoch)notice("图片读取失败",true)};reader.readAsDataURL(f);file.value=""};
-  document.getElementById("add-row").onclick=()=>{d.table.rows.push({name:"",cells:d.table.columns.map(()=>"")});markDirty();editableTable()};
-  document.getElementById("add-col").onclick=()=>{d.table.columns.push("新列");d.table.rows.forEach(r=>r.cells.push(""));markDirty();editableTable()};
+  document.getElementById("add-row").onclick=()=>{if(d.table.rows.length>=200){notice("最多支持 200 行",true);return}d.table.rows.push({name:"",cells:d.table.columns.map(()=>"")});markDirty();editableTable()};
+  document.getElementById("add-col").onclick=()=>{if(d.table.columns.length>=30){notice("最多支持 30 列",true);return}d.table.columns.push("新列");d.table.rows.forEach(r=>r.cells.push(""));markDirty();editableTable()};
   document.getElementById("discard").onclick=()=>{if(!state.dirty||confirm("确定放弃未保存的修改？")){state.draft=structuredClone(state.content);state.dirty=false;showPage()}};
   document.getElementById("save-content").onclick=saveContent;
   editableTable();markDirty(false);
@@ -143,12 +143,15 @@ function renderContent(view){
 function markDirty(change=true){if(change)state.dirty=true;const el=document.getElementById("dirty");if(el)el.textContent=state.dirty?"有未保存的更改":""}
 function editableTable(){
   const table=state.draft.table,el=document.getElementById("editable");
-  el.innerHTML='<div class="table-wrap"><table class="editable"><thead><tr><th>节点名称</th>'+table.columns.map((c,i)=>'<th><input aria-label="列名" data-col="'+i+'" value="'+esc(c)+'"><button class="danger" data-delete-col="'+i+'">删除列</button></th>').join("")+'<th>操作</th></tr></thead><tbody>'+table.rows.map((row,i)=>'<tr><td><input aria-label="节点名称" data-name="'+i+'" value="'+esc(row.name)+'"></td>'+table.columns.map((_,j)=>'<td><input aria-label="单元格" data-cell="'+i+','+j+'" value="'+esc(row.cells[j]||"")+'"></td>').join("")+'<td><button class="danger" data-delete-row="'+i+'">删除行</button></td></tr>').join("")+'</tbody></table></div>';
+  const oldScroll=el.querySelector(".table-wrap")?.scrollLeft||0;
+  const minWidth=176+table.columns.length*152+84;
+  el.innerHTML='<div class="table-wrap" tabindex="0" aria-label="节点表格编辑区"><table class="editable" style="min-width:'+minWidth+'px"><colgroup><col style="width:176px">'+table.columns.map(()=>'<col>').join("")+'<col style="width:84px"></colgroup><thead><tr><th>节点名称</th>'+table.columns.map((c,i)=>'<th><div class="column-controls"><input aria-label="列名" data-col="'+i+'" value="'+esc(c)+'"><button type="button" class="danger" data-delete-col="'+i+'" title="删除列" aria-label="删除第 '+(i+1)+' 列">×</button></div></th>').join("")+'<th>操作</th></tr></thead><tbody>'+table.rows.map((row,i)=>'<tr><td><textarea rows="2" aria-label="节点名称" data-name="'+i+'">'+esc(row.name)+'</textarea></td>'+table.columns.map((_,j)=>'<td><textarea rows="2" aria-label="单元格" data-cell="'+i+','+j+'">'+esc(row.cells[j]||"")+'</textarea></td>').join("")+'<td><button type="button" class="danger" data-delete-row="'+i+'" title="删除行" aria-label="删除第 '+(i+1)+' 行">删除</button></td></tr>').join("")+'</tbody></table></div>';
+  el.querySelector(".table-wrap").scrollLeft=oldScroll;
   el.querySelectorAll("[data-col]").forEach(i=>i.oninput=()=>{table.columns[Number(i.dataset.col)]=i.value;markDirty()});
   el.querySelectorAll("[data-name]").forEach(i=>i.oninput=()=>{table.rows[Number(i.dataset.name)].name=i.value;markDirty()});
   el.querySelectorAll("[data-cell]").forEach(i=>i.oninput=()=>{const [r,c]=i.dataset.cell.split(",").map(Number);table.rows[r].cells[c]=i.value;markDirty()});
-  el.querySelectorAll("[data-delete-col]").forEach(b=>b.onclick=()=>{const i=Number(b.dataset.deleteCol);table.columns.splice(i,1);table.rows.forEach(r=>r.cells.splice(i,1));markDirty();editableTable()});
-  el.querySelectorAll("[data-delete-row]").forEach(b=>b.onclick=()=>{table.rows.splice(Number(b.dataset.deleteRow),1);markDirty();editableTable()});
+  el.querySelectorAll("[data-delete-col]").forEach(b=>b.onclick=()=>{const i=Number(b.dataset.deleteCol);if(!confirm("删除该列及其所有单元格？"))return;table.columns.splice(i,1);table.rows.forEach(r=>r.cells.splice(i,1));markDirty();editableTable()});
+  el.querySelectorAll("[data-delete-row]").forEach(b=>b.onclick=()=>{if(!confirm("删除该行？"))return;table.rows.splice(Number(b.dataset.deleteRow),1);markDirty();editableTable()});
 }
 let savingEpoch=-1;
 async function saveContent(){
