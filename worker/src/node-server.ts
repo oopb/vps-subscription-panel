@@ -1,6 +1,7 @@
 import Database from "better-sqlite3";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdirSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import worker from "./index";
 import migrationSql from "../migrations/0001_schema.sql";
@@ -68,6 +69,24 @@ const dbPath = resolve(process.env.DB_PATH || "./data/panel.sqlite");
 const db = new SqliteD1Database(dbPath);
 const env = {
   DB: db as unknown as D1Database,
+  ASSETS: {
+    async fetch(request: Request): Promise<Response> {
+      const pathname = new URL(request.url).pathname;
+      const files: Record<string, [string, string]> = {
+        "/": ["index.html", "text/html; charset=utf-8"],
+        "/index.html": ["index.html", "text/html; charset=utf-8"],
+        "/assets/panel.js": ["assets/panel.js", "text/javascript; charset=utf-8"],
+        "/assets/panel.css": ["assets/panel.css", "text/css; charset=utf-8"],
+        "/assets/markdown.js": ["assets/markdown.js", "text/javascript; charset=utf-8"],
+      };
+      const entry = Object.hasOwn(files, pathname) ? files[pathname] : undefined;
+      if (!entry || !["GET", "HEAD"].includes(request.method)) return new Response("Not found", { status: 404 });
+      const data = await readFile(resolve(process.env.WEB_ROOT || "./web", entry[0]));
+      return new Response(request.method === "HEAD" ? null : new Uint8Array(data), {
+        headers: { "content-type": entry[1], "cache-control": "no-cache", "x-content-type-options": "nosniff" },
+      });
+    },
+  },
   ADMIN_USERNAME: process.env.ADMIN_USERNAME,
   ADMIN_PASSWORD: process.env.ADMIN_PASSWORD,
 };
