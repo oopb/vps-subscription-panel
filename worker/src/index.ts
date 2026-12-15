@@ -124,14 +124,15 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
 
   if (path === "/api/admin/content" && request.method === "PUT") {
     const body = await readJson<Record<string, unknown>>(request);
-    const textTitle = typeof body.textTitle === "string" ? body.textTitle : DEFAULT_TEXT_TITLE;
-    const tableTitle = typeof body.tableTitle === "string" ? body.tableTitle : DEFAULT_TABLE_TITLE;
-    const text = typeof body.text === "string" ? body.text : "";
+    if (typeof body.textTitle !== "string" || typeof body.tableTitle !== "string" || typeof body.text !== "string" || typeof body.subscriptionLinkPrefix !== "string") {
+      throw new HttpError(400, "展示内容字段不完整");
+    }
+    const { textTitle, tableTitle, text } = body;
     if (!isRecord(body.table) || !Array.isArray(body.table.columns) || !Array.isArray(body.table.rows) || body.table.columns.length > 30 || body.table.rows.length > 200) {
       throw new HttpError(400, "表格最多支持 30 列、200 行，且必须是有效表格");
     }
     const table = normalizeDisplayTable(body.table);
-    const subscriptionLinkPrefix = typeof body.subscriptionLinkPrefix === "string" ? body.subscriptionLinkPrefix.trim() : "";
+    const subscriptionLinkPrefix = body.subscriptionLinkPrefix.trim();
     if (new TextEncoder().encode(text).length > 1900000 || new TextEncoder().encode(JSON.stringify(table)).length > 1900000) {
       throw new HttpError(400, "展示内容过大，请使用外部图片地址或缩小图片");
     }

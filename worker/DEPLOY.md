@@ -174,7 +174,7 @@ npm run check:frontend
 npm test
 npm run check:deploy
 npm run deploy
-````
+```
 
 升级无需执行数据库迁移即可使用。建议部署前在 D1 控制台确认 Time Travel 恢复点，或者导出备份到受保护的本地路径。备份可能含密码哈希、会话与订阅配置，不得上传 GitHub。
 
