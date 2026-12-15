@@ -29,6 +29,7 @@ function notice(text="",error=false){const el=document.getElementById("notice");
 function handleError(err,expected=epoch){if(expected!==epoch)return;if(err.status===401){reset();showLogin("登录已失效，请重新登录");return}notice(err.message||"请求失败",true)}
 function safeSubscription(prefix,user){
   if(!prefix||!user)return "";
+  prefix=prefix.trim();
   const name=encodeURIComponent(user.subscriptionUsername||user.username);
   try{const url=new URL(prefix.includes("{username}")?prefix.replaceAll("{username}",name):prefix+name);return ["https:","http:"].includes(url.protocol)&&!url.username&&!url.password?url.href:""}catch{return ""}
 }
@@ -45,6 +46,7 @@ function mount(){
   root.innerHTML='<div class="shell"><aside class="sidebar"><div class="brand"><span class="mark">'+icon("brand")+'</span> VPS Panel</div><div class="nav-label">工作台</div><nav class="nav" aria-label="导航">'+tabs.filter(t=>!t.admin||state.user.isAdmin).map(t=>'<button type="button" data-page="'+t.id+'">'+icon(t.icon)+esc(t.label)+'</button>').join("")+'</nav><div class="sidebar-footer muted">订阅管理控制台</div></aside><div class="main"><header class="topbar"><span id="crumb" class="muted">工作台</span><div class="userbar"><span class="avatar">'+esc(state.user.username.slice(0,1).toUpperCase())+'</span><span>'+esc(state.user.username)+'</span><button id="logout" title="退出登录">'+icon("exit")+'退出</button></div></header><main class="content"><div id="notice" role="status" class="notice" hidden></div><div id="view" class="stack"></div></main></div></div>';
   root.querySelectorAll("[data-page]").forEach(b=>b.addEventListener("click",()=>openPage(b.dataset.page)));
   document.getElementById("logout").addEventListener("click",async e=>{
+    if(savingEpoch===epoch){notice("正在保存，请稍候");return}
     if(state.dirty&&!confirm("有未保存的展示内容，确定退出？"))return;
     const button=e.currentTarget;button.disabled=true;
     try{await api("/api/logout","POST",{});reset();showLogin()}
@@ -61,6 +63,7 @@ async function refreshHome(){
 }
 const paths={nodes:"/api/nodes",users:"/api/admin/users",content:"/api/admin/content"};
 async function openPage(page){
+  if(savingEpoch===epoch){notice("正在保存，请稍候");return}
   if(!tabs.some(t=>t.id===page&&(!t.admin||state.user.isAdmin)))return;
   state.page=page;const nav=++navigation, generation=epoch;notice();updateNav();showPage();
   if(!paths[page]||state[page]!==null)return;
@@ -122,7 +125,7 @@ function editUser(user){
 }
 function renderContent(view){
   const d=state.draft;
-  view.innerHTML=heading("展示内容","配置首页订阅入口、节点说明与展示表格。")+'<section class="card stack"><h2>主页按钮</h2><label>订阅链接前缀<input id="prefix" type="url" placeholder="https://example.com/sub/" value="'+esc(d.subscriptionLinkPrefix||"")+'"></label><small>支持直接拼接订阅用户名，也支持 {username} 占位符。首页固定显示订阅链接按钮。</small></section><section class="card stack"><h2>节点说明</h2><label>展示标题<input id="text-title" value="'+esc(d.textTitle||"")+'"></label><div class="actions"><button id="image-url">插入图片链接</button><button id="image-upload">上传小图片</button><input id="image-file" class="hidden" type="file" accept="image/png,image/jpeg,image/gif,image/webp"></div><div class="editor-grid"><label>Markdown<textarea id="text" rows="10">'+esc(d.text||"")+'</textarea></label><div class="stack"><h3>实时预览</h3><div class="preview markdown" id="preview"></div></div></div><small>建议使用外部图片地址；内嵌图片受 D1 容量限制。</small></section><section class="card stack"><h2>节点表格</h2><label>展示标题<input id="table-title" value="'+esc(d.tableTitle||"")+'"></label><div id="editable"></div><div class="actions"><button id="add-row">＋ 添加行</button><button id="add-col">＋ 添加列</button></div></section><div class="actions"><button id="save-content" class="primary">保存展示内容</button><button id="discard">放弃更改</button><span id="dirty" class="muted"></span></div>';
+  view.innerHTML=heading("展示内容","配置首页订阅入口、节点说明与展示表格。")+'<section class="card stack"><h2>主页按钮</h2><label>订阅链接前缀<input id="prefix" type="text" inputmode="url" placeholder="https://example.com/sub/" value="'+esc(d.subscriptionLinkPrefix||"")+'"></label><small>支持直接拼接订阅用户名，也支持 {username} 占位符。首页固定显示订阅链接按钮。</small></section><section class="card stack"><h2>节点说明</h2><label>展示标题<input id="text-title" value="'+esc(d.textTitle||"")+'"></label><div class="actions"><button id="image-url">插入图片链接</button><button id="image-upload">上传小图片</button><input id="image-file" class="hidden" type="file" accept="image/png,image/jpeg,image/gif,image/webp"></div><div class="editor-grid"><label>Markdown<textarea id="text" rows="10">'+esc(d.text||"")+'</textarea></label><div class="stack"><h3>实时预览</h3><div class="preview markdown" id="preview"></div></div></div><small>建议使用外部图片地址；内嵌图片受 D1 容量限制。</small></section><section class="card stack"><h2>节点表格</h2><label>展示标题<input id="table-title" value="'+esc(d.tableTitle||"")+'"></label><div id="editable"></div><div class="actions"><button id="add-row">＋ 添加行</button><button id="add-col">＋ 添加列</button></div></section><div class="actions"><button id="save-content" class="primary">保存展示内容</button><button id="discard">放弃更改</button><span id="dirty" class="muted"></span></div>';
   const bind=(id,key)=>document.getElementById(id).oninput=e=>{d[key]=e.target.value;markDirty()};
   bind("prefix","subscriptionLinkPrefix");bind("text-title","textTitle");bind("table-title","tableTitle");
   const textarea=document.getElementById("text");let timer;
@@ -160,5 +163,5 @@ async function saveContent(){
   }catch(error){handleError(error,generation)}finally{if(savingEpoch===generation)savingEpoch=-1;if(generation===epoch&&nav===navigation)view.querySelectorAll("input,textarea,button").forEach(el=>el.disabled=false)}
 }
 window.addEventListener("beforeunload",e=>{if(state.dirty){e.preventDefault();e.returnValue=""}});
-async function init(){try{const data=await api("/api/home");state.user=data.user;state.prefix=data.subscriptionLinkPrefix||"";mount()}catch(e){if(e.status===401)showLogin();else{root.innerHTML='<main class="center"><section class="card stack"><h2>暂时无法连接</h2><p class="muted">'+esc(e.message)+'</p><button id="retry-init">重试</button><button id="login-instead">前往登录</button></section></main>';document.getElementById("retry-init").onclick=init;document.getElementById("login-instead").onclick=()=>showLogin()}}}
+async function init(){const generation=++epoch;try{const data=await api("/api/home");if(generation!==epoch)return;state.user=data.user;state.prefix=data.subscriptionLinkPrefix||"";mount()}catch(e){if(generation!==epoch)return;if(e.status===401)showLogin();else{root.innerHTML='<main class="center"><section class="card stack"><h2>暂时无法连接</h2><p class="muted">'+esc(e.message)+'</p><button id="retry-init">重试</button><button id="login-instead">前往登录</button></section></main>';document.getElementById("retry-init").onclick=init;document.getElementById("login-instead").onclick=()=>{reset();showLogin()}}}}
 init();

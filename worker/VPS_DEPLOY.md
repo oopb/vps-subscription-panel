@@ -41,7 +41,7 @@ npm run build:vps
 
 ## 4. 首次启动
 
-首次启动时，如果 SQLite 数据库里还没有用户，会用 `ADMIN_USERNAME` 和 `ADMIN_PASSWORD` 创建管理员。
+首次登录时，如果 SQLite 数据库里还没有用户，会用 `ADMIN_USERNAME` 和 `ADMIN_PASSWORD` 创建管理员。
 
 ```bash
 ADMIN_USERNAME=admin \
@@ -123,12 +123,6 @@ sudo systemctl restart vps-subscription-panel
 
 ## 7. 配置订阅前缀
 
-管理员登录后，在“订阅前缀”里填写 S-UI 的真实订阅接口前缀。
+管理员登录后，在“展示内容 → 主页按钮”填写用户实际可访问的订阅前缀。新版首页直接打开用户专属的上游链接，因此不能使用仅服务器本身可访问的 localhost 地址。
 
-如果 S-UI 和面板在同一台 VPS 上，优先使用本机地址，例如：
-
-```text
-http://127.0.0.1:端口/真实订阅路径
-```
-
-如果不在同一台 VPS 上，使用那台 S-UI 可以被当前 VPS 访问到的地址。
+部署时保留原有 SQLite 文件和 DB_PATH，且 WorkingDirectory 为 worker 目录；静态资源默认来自 ./web，也可用 WEB_ROOT 指定绝对路径。不需要数据库迁移。

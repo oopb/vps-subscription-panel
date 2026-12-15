@@ -120,7 +120,10 @@ export default {
       }
 
       if (url.pathname.startsWith("/api/")) {
-        return await handleApi(request, env);
+        const start = performance.now();
+        const response = await handleApi(request, env);
+        response.headers.set("Server-Timing", `api;dur=${(performance.now() - start).toFixed(1)}`);
+        return response;
       }
 
       return notFound();
@@ -649,7 +652,7 @@ async function generateConfigForUser(
     name: prefix.name,
     url: buildSubscriptionUrl(prefix.url_prefix, subscriptionName),
   }));
-  const fetched = await fetchSubscriptionsInBatches(jobs);
+  const fetched = await fetchSubscriptionsWithConcurrency(jobs);
   const sources: SourceStatus[] = [];
   const nodes: ProxyNode[] = [];
   const sourceEntries: ParsedNodeEntry[] = [];
@@ -697,7 +700,7 @@ function buildSubscriptionUrl(prefix: string, username: string): string {
   return prefix.includes("{username}") ? prefix.replaceAll("{username}", encoded) : prefix + encoded;
 }
 
-async function fetchSubscriptionsInBatches(
+async function fetchSubscriptionsWithConcurrency(
   jobs: Array<{ name: string; url: string }>,
 ): Promise<FetchSubscriptionResult[]> {
   const results: FetchSubscriptionResult[] = new Array(jobs.length);
