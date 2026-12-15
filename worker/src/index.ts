@@ -3,6 +3,7 @@ import DEFAULT_TEMPLATE from "../template.yaml";
 
 type Env = {
   DB: D1Database;
+  ASSETS?: { fetch(request: Request): Promise<Response> };
   ADMIN_USERNAME?: string;
   ADMIN_PASSWORD?: string;
 };
@@ -100,16 +101,15 @@ const DEFAULT_TABLE: DisplayTable = {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     try {
-      await ensureBootstrapAdmin(env);
       const url = new URL(request.url);
 
-      if (url.pathname === "/" || url.pathname === "/index.html") {
-        return htmlResponse(APP_HTML);
+      if (env.ASSETS && (url.pathname === "/" || url.pathname === "/index.html" || url.pathname.startsWith("/assets/"))) {
+        return env.ASSETS.fetch(request);
       }
 
       if (url.pathname === "/subscription.yaml" && request.method === "GET") {
         const user = await requireUser(request, env);
-        const result = await generateConfigForUser(env, user);
+        const result = await generateConfigForUser(env, user, false);
         return new Response(result.yaml, {
           headers: {
             "content-type": "text/yaml; charset=utf-8",
@@ -120,7 +120,10 @@ export default {
       }
 
       if (url.pathname.startsWith("/api/")) {
-        return await handleApi(request, env);
+        const start = performance.now();
+        const response = await handleApi(request, env);
+        response.headers.set("Server-Timing", `api;dur=${(performance.now() - start).toFixed(1)}`);
+        return response;
       }
 
       return notFound();
@@ -139,11 +142,24 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
   const path = url.pathname;
 
   if (path === "/api/login" && request.method === "POST") {
+    await ensureBootstrapAdmin(env);
     return await login(request, env);
   }
 
   if (path === "/api/logout" && request.method === "POST") {
     return await logout(request, env);
+  }
+
+  if (path === "/api/home" && request.method === "GET") {
+    const user = await requireUser(request, env);
+    const subscriptionLinkPrefix = await getSetting(env, "home_subscription_link_prefix", "");
+    return jsonResponse({ user, subscriptionLinkPrefix });
+  }
+
+  if (path === "/api/nodes" && request.method === "GET") {
+    await requireUser(request, env);
+    const { textTitle, tableTitle, text, table } = await getDisplayContent(env);
+    return jsonResponse({ textTitle, tableTitle, text, table });
   }
 
   if (path === "/api/me" && request.method === "GET") {
@@ -202,17 +218,22 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
     const text = typeof body.text === "string" ? body.text : "";
     const table = normalizeDisplayTable(body.table);
     const subscriptionLinkPrefix = typeof body.subscriptionLinkPrefix === "string" ? body.subscriptionLinkPrefix.trim() : "";
-    const showGenerateButton = body.showGenerateButton === undefined ? true : boolField(body.showGenerateButton);
-    const showSubscriptionLinkButton =
-      body.showSubscriptionLinkButton === undefined ? true : boolField(body.showSubscriptionLinkButton);
-    await setSetting(env, "node_display_text_title", textTitle);
-    await setSetting(env, "node_display_table_title", tableTitle);
-    await setSetting(env, "node_display_text", text);
-    await setSetting(env, "node_display_table", JSON.stringify(table));
-    await setSetting(env, "shadowrocket_use_base64", boolField(body.shadowrocketUseBase64) ? "true" : "false");
-    await setSetting(env, "home_subscription_link_prefix", subscriptionLinkPrefix);
-    await setSetting(env, "home_show_generate_button", showGenerateButton ? "true" : "false");
-    await setSetting(env, "home_show_subscription_link_button", showSubscriptionLinkButton ? "true" : "false");
+    // Keep legacy switches unless explicitly supplied by an older API client.
+    if (new TextEncoder().encode(text).length > 1900000 || new TextEncoder().encode(JSON.stringify(table)).length > 1900000) {
+      throw new HttpError(400, "展示内容过大，请使用外部图片地址或缩小图片");
+    }
+    const settings: Record<string, string> = {
+      node_display_text_title: textTitle,
+      node_display_table_title: tableTitle,
+      node_display_text: text,
+      node_display_table: JSON.stringify(table),
+      home_subscription_link_prefix: subscriptionLinkPrefix,
+    };
+    if (subscriptionLinkPrefix) validateHomePrefix(subscriptionLinkPrefix);
+    if (body.shadowrocketUseBase64 !== undefined) settings.shadowrocket_use_base64 = boolField(body.shadowrocketUseBase64) ? "true" : "false";
+    if (body.showGenerateButton !== undefined) settings.home_show_generate_button = boolField(body.showGenerateButton) ? "true" : "false";
+    if (body.showSubscriptionLinkButton !== undefined) settings.home_show_subscription_link_button = boolField(body.showSubscriptionLinkButton) ? "true" : "false";
+    await setSettings(env, settings);
     return jsonResponse(await getDisplayContent(env));
   }
 
@@ -253,16 +274,14 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
 }
 
 async function ensureBootstrapAdmin(env: Env): Promise<void> {
-  const row = await env.DB.prepare("SELECT COUNT(*) AS count FROM users").first<{ count: number }>();
+  if (!env.ADMIN_USERNAME || !env.ADMIN_PASSWORD) return;
+  const row = await env.DB.prepare("SELECT 1 AS count FROM users LIMIT 1").first<{ count: number }>();
   if ((row?.count ?? 0) > 0) {
-    return;
-  }
-  if (!env.ADMIN_USERNAME || !env.ADMIN_PASSWORD) {
     return;
   }
   const hash = await hashPassword(env.ADMIN_PASSWORD);
   await env.DB.prepare(
-    "INSERT INTO users(username, password_hash, subscription_username, is_admin, is_active) VALUES (?, ?, ?, 1, 1)",
+    "INSERT OR IGNORE INTO users(username, password_hash, subscription_username, is_admin, is_active) SELECT ?, ?, ?, 1, 1 WHERE NOT EXISTS (SELECT 1 FROM users)",
   )
     .bind(env.ADMIN_USERNAME, hash, env.ADMIN_USERNAME)
     .run();
@@ -272,7 +291,9 @@ async function login(request: Request, env: Env): Promise<Response> {
   const body = await readJson<Record<string, unknown>>(request);
   const username = stringField(body.username, "用户名");
   const password = stringField(body.password, "密码");
-  const row = await env.DB.prepare("SELECT * FROM users WHERE username = ?").bind(username).first<UserRecord & { password_hash: string }>();
+  const row = await env.DB.prepare(
+    "SELECT users.*, (SELECT value FROM settings WHERE key = 'home_subscription_link_prefix') AS home_prefix FROM users WHERE username = ?",
+  ).bind(username).first<UserRecord & { password_hash: string; home_prefix: string | null }>();
 
   if (!row || row.is_active !== 1 || !(await verifyPassword(password, row.password_hash))) {
     throw new HttpError(401, "用户名或密码不正确");
@@ -288,7 +309,7 @@ async function login(request: Request, env: Env): Promise<Response> {
 
   const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
   const cookie = `${SESSION_COOKIE}=${encodeURIComponent(token)}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${SESSION_SECONDS}${secure}`;
-  return jsonResponse({ user: toSessionUser(row) }, 200, { "set-cookie": cookie });
+  return jsonResponse({ user: toSessionUser(row), subscriptionLinkPrefix: row.home_prefix ?? "" }, 200, { "set-cookie": cookie });
 }
 
 async function logout(request: Request, env: Env): Promise<Response> {
@@ -433,7 +454,8 @@ async function updateUser(env: Env, id: number, body: Record<string, unknown>): 
   }
 
   if (sets.length === 0) {
-    return existing;
+    const { password_hash: _passwordHash, ...publicUser } = existing;
+    return publicUser;
   }
 
   if (existing.is_admin === 1 && (!nextIsAdmin || !nextIsActive) && (await countActiveAdmins(env)) <= 1) {
@@ -485,14 +507,19 @@ async function getDisplayContent(
   showGenerateButton: boolean;
   showSubscriptionLinkButton: boolean;
 }> {
-  const textTitle = await getSetting(env, "node_display_text_title", DEFAULT_TEXT_TITLE);
-  const tableTitle = await getSetting(env, "node_display_table_title", DEFAULT_TABLE_TITLE);
-  const text = await getSetting(env, "node_display_text", "");
-  const tableRaw = await getSetting(env, "node_display_table", JSON.stringify(DEFAULT_TABLE));
-  const shadowrocketUseBase64 = (await getSetting(env, "shadowrocket_use_base64", "false")) === "true";
-  const subscriptionLinkPrefix = await getSetting(env, "home_subscription_link_prefix", "");
-  const showGenerateButton = (await getSetting(env, "home_show_generate_button", "true")) === "true";
-  const showSubscriptionLinkButton = (await getSetting(env, "home_show_subscription_link_button", "true")) === "true";
+  const values = await getSettings(env, [
+    "node_display_text_title", "node_display_table_title", "node_display_text",
+    "node_display_table", "shadowrocket_use_base64", "home_subscription_link_prefix",
+    "home_show_generate_button", "home_show_subscription_link_button",
+  ]);
+  const textTitle = values.node_display_text_title ?? DEFAULT_TEXT_TITLE;
+  const tableTitle = values.node_display_table_title ?? DEFAULT_TABLE_TITLE;
+  const text = values.node_display_text ?? "";
+  const tableRaw = values.node_display_table ?? JSON.stringify(DEFAULT_TABLE);
+  const shadowrocketUseBase64 = values.shadowrocket_use_base64 === "true";
+  const subscriptionLinkPrefix = values.home_subscription_link_prefix ?? "";
+  const showGenerateButton = values.home_show_generate_button !== "false";
+  const showSubscriptionLinkButton = values.home_show_subscription_link_button !== "false";
   let table = DEFAULT_TABLE;
   try {
     table = normalizeDisplayTable(JSON.parse(tableRaw));
@@ -509,6 +536,32 @@ async function getDisplayContent(
     showGenerateButton,
     showSubscriptionLinkButton,
   };
+}
+
+async function getSettings(env: Env, keys: string[]): Promise<Record<string, string>> {
+  const result = await env.DB.prepare(
+    "SELECT key, value FROM settings WHERE key IN (" + keys.map(() => "?").join(",") + ")",
+  ).bind(...keys).all<{ key: string; value: string }>();
+  return Object.fromEntries((result.results || []).map(row => [row.key, row.value]));
+}
+
+async function setSettings(env: Env, values: Record<string, string>): Promise<void> {
+  const entries = Object.entries(values);
+  if (!entries.length) return;
+  await env.DB.prepare(
+    "INSERT INTO settings(key, value, updated_at) VALUES " +
+    entries.map(() => "(?, ?, CURRENT_TIMESTAMP)").join(",") +
+    " ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
+  ).bind(...entries.flat()).run();
+}
+
+function validateHomePrefix(prefix: string): void {
+  try {
+    const url = new URL(prefix.replaceAll("{username}", "example"));
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) throw new Error();
+  } catch {
+    throw new HttpError(400, "订阅链接前缀必须为有效的 HTTP 或 HTTPS 地址");
+  }
 }
 
 async function getSetting(env: Env, key: string, fallback: string): Promise<string> {
@@ -548,13 +601,9 @@ async function createPrefix(env: Env, body: Record<string, unknown>): Promise<Su
   const enabled = body.enabled === undefined ? 1 : boolField(body.enabled) ? 1 : 0;
   const sortOrder = numberField(body.sortOrder, 0);
 
-  await env.DB.prepare(
-    "INSERT INTO subscription_prefixes(name, url_prefix, enabled, sort_order) VALUES (?, ?, ?, ?)",
-  )
-    .bind(name, urlPrefix, enabled, sortOrder)
-    .run();
-
-  const row = await env.DB.prepare("SELECT * FROM subscription_prefixes ORDER BY id DESC LIMIT 1").first<SubscriptionPrefix>();
+  const row = await env.DB.prepare(
+    "INSERT INTO subscription_prefixes(name, url_prefix, enabled, sort_order) VALUES (?, ?, ?, ?) RETURNING *",
+  ).bind(name, urlPrefix, enabled, sortOrder).first<SubscriptionPrefix>();
   if (!row) throw new HttpError(500, "创建前缀失败");
   return row;
 }
@@ -590,8 +639,12 @@ async function updatePrefix(env: Env, id: number, body: Record<string, unknown>)
 async function generateConfigForUser(
   env: Env,
   user: SessionUser,
+  includeShadowrocket = true,
 ): Promise<{ yaml: string; nodeCount: number; sources: SourceStatus[]; shadowrocket: ShadowrocketBundle }> {
-  const prefixes = await listPrefixes(env, true);
+  const [prefixes, settings] = await Promise.all([
+    listPrefixes(env, true),
+    getSettings(env, ["ipv6_mapping", "shadowrocket_use_base64"]),
+  ]);
   if (prefixes.length === 0) {
     throw new HttpError(400, "管理员还没有配置任何订阅链接前缀");
   }
@@ -601,7 +654,7 @@ async function generateConfigForUser(
     name: prefix.name,
     url: buildSubscriptionUrl(prefix.url_prefix, subscriptionName),
   }));
-  const fetched = await fetchSubscriptionsInBatches(jobs);
+  const fetched = await fetchSubscriptionsWithConcurrency(jobs);
   const sources: SourceStatus[] = [];
   const nodes: ProxyNode[] = [];
   const sourceEntries: ParsedNodeEntry[] = [];
@@ -622,12 +675,16 @@ async function generateConfigForUser(
     throw new HttpError(502, details ? `没有从订阅源解析到节点。${details}` : "没有从订阅源解析到节点");
   }
 
-  const mapped = appendIpv6Nodes(nodes, sourceEntries, await getIpv6Mapping(env));
+  let mapping: Record<string, string[]> = {};
+  try { mapping = normalizeIpv6Mapping(JSON.parse(settings.ipv6_mapping ?? "{}")); } catch { /* preserve fallback */ }
+  const mapped = appendIpv6Nodes(nodes, sourceEntries, mapping);
   const uniqueNodes = dedupeNodeNames(mapped.nodes);
   const yaml = generateYaml(DEFAULT_TEMPLATE, uniqueNodes);
   const shadowrocketLinks = [...sourceEntries.map((entry) => entry.shareLink), ...mapped.ipv6Entries.map((entry) => entry.shareLink)];
-  const shadowrocketUseBase64 = (await getSetting(env, "shadowrocket_use_base64", "false")) === "true";
-  const shadowrocket = buildShadowrocketBundle(shadowrocketLinks, shadowrocketUseBase64);
+  const shadowrocketUseBase64 = settings.shadowrocket_use_base64 === "true";
+  const shadowrocket = includeShadowrocket
+    ? buildShadowrocketBundle(shadowrocketLinks, shadowrocketUseBase64)
+    : { text: "", qrDataUrl: null, qrError: null, linkCount: 0, useBase64: shadowrocketUseBase64 };
   return { yaml, nodeCount: uniqueNodes.length, sources, shadowrocket };
 }
 
@@ -645,22 +702,30 @@ function buildSubscriptionUrl(prefix: string, username: string): string {
   return prefix.includes("{username}") ? prefix.replaceAll("{username}", encoded) : prefix + encoded;
 }
 
-async function fetchSubscriptionsInBatches(
+async function fetchSubscriptionsWithConcurrency(
   jobs: Array<{ name: string; url: string }>,
 ): Promise<FetchSubscriptionResult[]> {
-  const results: FetchSubscriptionResult[] = [];
-  for (let i = 0; i < jobs.length; i += 6) {
-    const batch = jobs.slice(i, i + 6);
-    const settled = await Promise.all(batch.map((job) => fetchSubscription(job.name, job.url)));
-    results.push(...settled);
+  const results: FetchSubscriptionResult[] = new Array(jobs.length);
+  let next = 0;
+  const deadline = Date.now() + 20000;
+  async function consume(): Promise<void> {
+    while (next < jobs.length) {
+      const index = next++;
+      const job = jobs[index];
+      results[index] = await fetchSubscription(job.name, job.url, Math.min(8000, deadline - Date.now()));
+    }
   }
+  await Promise.all(Array.from({ length: Math.min(6, jobs.length) }, consume));
   return results;
 }
 
-async function fetchSubscription(name: string, url: string): Promise<FetchSubscriptionResult> {
+async function fetchSubscription(name: string, url: string, timeoutMs: number): Promise<FetchSubscriptionResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(0, timeoutMs));
   try {
-    const response = await fetchSubscriptionWithRetries(url);
-    const content = (await response.text()).trim();
+    if (timeoutMs <= 0) throw new Error("订阅生成超出时间预算");
+    const response = await fetch(url, { redirect: "follow", signal: controller.signal });
+    const content = (await readLimitedResponse(response)).trim();
     if (!response.ok) {
       throw new Error(describeHttpErrorClean(response.status, content));
     }
@@ -668,7 +733,7 @@ async function fetchSubscription(name: string, url: string): Promise<FetchSubscr
     return {
       name,
       url,
-      ok: true,
+      ok: parsed.nodes.length > 0,
       nodeCount: parsed.nodes.length,
       nodes: parsed.nodes,
       entries: parsed.entries,
@@ -682,13 +747,38 @@ async function fetchSubscription(name: string, url: string): Promise<FetchSubscr
       nodeCount: 0,
       nodes: [],
       entries: [],
-      error: error instanceof Error ? error.message : String(error),
+      error: controller.signal.aborted ? "订阅源请求超时" : error instanceof Error ? error.message : String(error),
     };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-async function fetchSubscriptionWithRetries(url: string): Promise<Response> {
-  return fetch(url, { redirect: "follow" });
+async function readLimitedResponse(response: Response): Promise<string> {
+  const limit = 2 * 1024 * 1024;
+  if (Number(response.headers.get("content-length") || 0) > limit) {
+    await response.body?.cancel();
+    throw new Error("订阅源响应超过 2 MiB");
+  }
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let bytes = 0;
+  let text = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return text + decoder.decode();
+      bytes += value.byteLength;
+      if (bytes > limit) {
+        await reader.cancel();
+        throw new Error("订阅源响应超过 2 MiB");
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 function describeHttpError(status: number, body = ""): string {
@@ -1670,15 +1760,6 @@ function jsonResponse(data: unknown, status = 200, extraHeaders: Record<string, 
   });
 }
 
-function htmlResponse(html: string): Response {
-  return new Response(html, {
-    headers: {
-      "content-type": "text/html; charset=utf-8",
-      "cache-control": "no-store",
-    },
-  });
-}
-
 function notFound(): Response {
   return jsonResponse({ error: "Not found" }, 404);
 }
@@ -1692,1304 +1773,3 @@ class HttpError extends Error {
   }
 }
 
-const APP_HTML = String.raw`<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>订阅面板</title>
-  <style>
-    :root {
-      color-scheme: light;
-      --bg: #f6f7f9;
-      --surface: #ffffff;
-      --surface-2: #eef2f6;
-      --text: #1f2933;
-      --muted: #637083;
-      --line: #d8dee8;
-      --accent: #116a7b;
-      --accent-strong: #0b5563;
-      --danger: #b42318;
-      --ok: #147a3d;
-      --shadow: 0 10px 28px rgba(31, 41, 51, 0.08);
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      min-height: 100vh;
-      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      color: var(--text);
-      background: var(--bg);
-    }
-    button, input, textarea {
-      font: inherit;
-    }
-    button {
-      border: 1px solid var(--line);
-      background: var(--surface);
-      color: var(--text);
-      border-radius: 8px;
-      padding: 8px 12px;
-      cursor: pointer;
-    }
-    button.primary {
-      background: var(--accent);
-      color: #fff;
-      border-color: var(--accent);
-    }
-    button.primary:hover { background: var(--accent-strong); }
-    button.danger { color: var(--danger); border-color: #f1b4ad; }
-    button:disabled { opacity: 0.55; cursor: not-allowed; }
-    input, textarea {
-      width: 100%;
-      border: 1px solid var(--line);
-      border-radius: 8px;
-      background: #fff;
-      color: var(--text);
-      padding: 9px 10px;
-      outline: none;
-    }
-    textarea {
-      min-height: 160px;
-      resize: vertical;
-      line-height: 1.5;
-      font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
-      font-size: 13px;
-    }
-    label {
-      display: grid;
-      gap: 6px;
-      color: var(--muted);
-      font-size: 13px;
-      font-weight: 600;
-    }
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 13px;
-    }
-    th, td {
-      border-bottom: 1px solid var(--line);
-      padding: 9px 8px;
-      text-align: left;
-      vertical-align: top;
-    }
-    th {
-      color: var(--muted);
-      font-weight: 700;
-      background: var(--surface-2);
-    }
-    .login {
-      min-height: 100vh;
-      display: grid;
-      place-items: center;
-      padding: 24px;
-    }
-    .login-panel {
-      width: min(420px, 100%);
-      background: var(--surface);
-      border: 1px solid var(--line);
-      border-radius: 8px;
-      box-shadow: var(--shadow);
-      padding: 22px;
-    }
-    .login-panel h1 {
-      margin: 0 0 18px;
-      font-size: 24px;
-      letter-spacing: 0;
-    }
-    .app {
-      min-height: 100vh;
-      display: grid;
-      grid-template-rows: auto 1fr;
-    }
-    .topbar {
-      display: flex;
-      gap: 12px;
-      align-items: center;
-      justify-content: space-between;
-      padding: 14px 20px;
-      background: var(--surface);
-      border-bottom: 1px solid var(--line);
-      position: sticky;
-      top: 0;
-      z-index: 5;
-    }
-    .brand {
-      font-size: 18px;
-      font-weight: 800;
-    }
-    .userbar {
-      display: flex;
-      gap: 8px;
-      align-items: center;
-      color: var(--muted);
-      font-size: 13px;
-    }
-    .layout {
-      display: grid;
-      grid-template-columns: 220px minmax(0, 1fr);
-      min-height: 0;
-    }
-    .nav {
-      border-right: 1px solid var(--line);
-      background: #fbfcfd;
-      padding: 14px;
-    }
-    .nav button {
-      width: 100%;
-      text-align: left;
-      margin-bottom: 8px;
-    }
-    .nav button.active {
-      background: var(--accent);
-      color: white;
-      border-color: var(--accent);
-    }
-    .content {
-      padding: 18px;
-      min-width: 0;
-    }
-    .panel {
-      background: var(--surface);
-      border: 1px solid var(--line);
-      border-radius: 8px;
-      box-shadow: var(--shadow);
-      padding: 16px;
-      margin-bottom: 16px;
-    }
-    .panel h2 {
-      margin: 0 0 14px;
-      font-size: 18px;
-      letter-spacing: 0;
-    }
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 12px;
-    }
-    .actions {
-      display: flex;
-      gap: 8px;
-      flex-wrap: wrap;
-      align-items: center;
-      margin-top: 12px;
-    }
-    .message {
-      margin-top: 10px;
-      color: var(--muted);
-      font-size: 13px;
-      white-space: pre-wrap;
-    }
-    .error { color: var(--danger); }
-    .ok { color: var(--ok); }
-    .readonly-text {
-      white-space: pre-wrap;
-      line-height: 1.6;
-      color: var(--text);
-    }
-    .markdown-content {
-      line-height: 1.7;
-      overflow-wrap: anywhere;
-      color: var(--text);
-    }
-    .markdown-content > :first-child { margin-top: 0; }
-    .markdown-content > :last-child { margin-bottom: 0; }
-    .markdown-content p,
-    .markdown-content ul,
-    .markdown-content ol,
-    .markdown-content blockquote,
-    .markdown-content pre {
-      margin: 0 0 12px;
-    }
-    .markdown-content ul,
-    .markdown-content ol {
-      padding-left: 22px;
-    }
-    .markdown-content blockquote {
-      border-left: 3px solid var(--line);
-      color: var(--muted);
-      padding-left: 12px;
-    }
-    .markdown-content pre {
-      overflow: auto;
-      border: 1px solid var(--line);
-      border-radius: 8px;
-      background: #f8fafc;
-      padding: 12px;
-    }
-    .markdown-content code {
-      border-radius: 6px;
-      background: #eef2f6;
-      padding: 2px 5px;
-      font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
-      font-size: 0.92em;
-    }
-    .markdown-content pre code {
-      background: transparent;
-      padding: 0;
-    }
-    .markdown-content img {
-      display: block;
-      max-width: 100%;
-      max-height: 560px;
-      width: auto;
-      height: auto;
-      border: 1px solid var(--line);
-      border-radius: 8px;
-      margin: 10px 0 14px;
-    }
-    .markdown-tools {
-      border: 1px solid var(--line);
-      border-radius: 8px;
-      background: #fbfcfd;
-      padding: 12px;
-      margin: 12px 0;
-    }
-    .hidden-file {
-      display: none;
-    }
-    .table-scroll {
-      overflow: auto;
-      border: 1px solid var(--line);
-      border-radius: 8px;
-    }
-    .table-scroll table th, .table-scroll table td {
-      min-width: 120px;
-    }
-    .inline-check {
-      width: auto;
-      margin-right: 6px;
-    }
-    .compact-input {
-      min-width: 120px;
-      padding: 7px 8px;
-      font-size: 13px;
-    }
-    .mono {
-      font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
-      font-size: 12px;
-    }
-    .split {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-      gap: 14px;
-    }
-    @media (max-width: 760px) {
-      .layout { grid-template-columns: 1fr; }
-      .nav {
-        display: flex;
-        gap: 8px;
-        overflow-x: auto;
-        border-right: 0;
-        border-bottom: 1px solid var(--line);
-      }
-      .nav button {
-        width: auto;
-        white-space: nowrap;
-        margin-bottom: 0;
-      }
-      .grid, .split { grid-template-columns: 1fr; }
-      .topbar { align-items: flex-start; flex-direction: column; }
-    }
-  </style>
-</head>
-<body>
-  <div id="app"></div>
-  <script>
-    var state = {
-      user: null,
-      content: null,
-      activeTab: "generate",
-      message: "",
-      error: "",
-      yaml: "",
-      nodeCount: 0,
-      sources: [],
-      shadowrocketText: "",
-      shadowrocketQrDataUrl: "",
-      shadowrocketQrError: "",
-      shadowrocketLinkCount: 0,
-      shadowrocketUseBase64: false,
-      admin: {
-        users: [],
-        prefixes: [],
-        mappingText: "{}",
-        contentTextTitle: "节点文字",
-        contentTableTitle: "节点表格",
-        contentText: "",
-        contentTable: { columns: [], rows: [] },
-        shadowrocketUseBase64: false,
-        subscriptionLinkPrefix: "",
-        showGenerateButton: true,
-        showSubscriptionLinkButton: true
-      }
-    };
-
-    var root = document.getElementById("app");
-
-    function esc(value) {
-      return String(value == null ? "" : value)
-        .replaceAll("&", "&amp;")
-        .replaceAll("<", "&lt;")
-        .replaceAll(">", "&gt;")
-        .replaceAll('"', "&quot;")
-        .replaceAll("'", "&#039;");
-    }
-
-    function safeLinkUrl(value) {
-      var raw = String(value || "").trim();
-      if (!raw) return "";
-      if (/^(https?:|mailto:)/i.test(raw)) return raw;
-      if (raw.startsWith("/") || raw.startsWith("./") || raw.startsWith("../") || raw.startsWith("#")) return raw;
-      return "";
-    }
-
-    function safeImageUrl(value) {
-      var raw = String(value || "").trim();
-      var lower = raw.toLowerCase();
-      if (!raw) return "";
-      if (lower.startsWith("http://") || lower.startsWith("https://")) return raw;
-      if (raw.startsWith("/") || raw.startsWith("./") || raw.startsWith("../")) return raw;
-      if (
-        lower.startsWith("data:image/png;base64,") ||
-        lower.startsWith("data:image/jpeg;base64,") ||
-        lower.startsWith("data:image/jpg;base64,") ||
-        lower.startsWith("data:image/gif;base64,") ||
-        lower.startsWith("data:image/webp;base64,")
-      ) return raw;
-      return "";
-    }
-
-    function tokenFor(tokens, html) {
-      tokens.push(html);
-      return "%%MDTOKEN" + (tokens.length - 1) + "%%";
-    }
-
-    function renderMarkdownInline(value) {
-      var tokens = [];
-      var source = String(value || "");
-      var tick = String.fromCharCode(96);
-      var inlineCodePattern = new RegExp(tick + "([^" + tick + "\\\\n]+)" + tick, "g");
-      source = source.replace(inlineCodePattern, function(_, code) {
-        return tokenFor(tokens, '<code>' + esc(code) + '</code>');
-      });
-      source = source.replace(/!\[([^\]\n]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, function(_, alt, url) {
-        var safeUrl = safeImageUrl(url);
-        if (!safeUrl) return "";
-        return tokenFor(tokens, '<img src="' + esc(safeUrl) + '" alt="' + esc(alt) + '" loading="lazy">');
-      });
-      source = source.replace(/\[([^\]\n]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, function(_, label, url) {
-        var safeUrl = safeLinkUrl(url);
-        if (!safeUrl) return esc(label);
-        return tokenFor(tokens, '<a href="' + esc(safeUrl) + '" target="_blank" rel="noopener noreferrer">' + esc(label) + '</a>');
-      });
-      source = esc(source)
-        .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
-        .replace(/__([^_\n]+)__/g, '<strong>$1</strong>')
-        .replace(/~~([^~\n]+)~~/g, '<del>$1</del>')
-        .replace(/\*([^*\n]+)\*/g, '<em>$1</em>')
-        .replace(/_([^_\n]+)_/g, '<em>$1</em>');
-      tokens.forEach(function(token, index) {
-        source = source.replaceAll("%%MDTOKEN" + index + "%%", token);
-      });
-      return source;
-    }
-
-    function renderMarkdown(markdown) {
-      var lines = String(markdown || "").replace(/\r\n/g, "\n").split("\n");
-      var html = [];
-      var paragraph = [];
-      var listType = "";
-      var codeLines = [];
-      var inCode = false;
-      var fence = String.fromCharCode(96) + String.fromCharCode(96) + String.fromCharCode(96);
-
-      function flushParagraph() {
-        if (!paragraph.length) return;
-        html.push('<p>' + renderMarkdownInline(paragraph.join(" ")) + '</p>');
-        paragraph = [];
-      }
-
-      function flushList() {
-        if (!listType) return;
-        html.push(listType === "ol" ? "</ol>" : "</ul>");
-        listType = "";
-      }
-
-      lines.forEach(function(line) {
-        if (line.slice(0, 3) === fence) {
-          if (inCode) {
-            html.push('<pre><code>' + esc(codeLines.join("\n")) + '</code></pre>');
-            codeLines = [];
-            inCode = false;
-          } else {
-            flushParagraph();
-            flushList();
-            inCode = true;
-          }
-          return;
-        }
-        if (inCode) {
-          codeLines.push(line);
-          return;
-        }
-
-        if (!line.trim()) {
-          flushParagraph();
-          flushList();
-          return;
-        }
-
-        var heading = line.match(/^(#{1,6})\s+(.+)$/);
-        if (heading) {
-          flushParagraph();
-          flushList();
-          var level = heading[1].length;
-          html.push('<h' + level + '>' + renderMarkdownInline(heading[2]) + '</h' + level + '>');
-          return;
-        }
-
-        var quote = line.match(/^>\s?(.+)$/);
-        if (quote) {
-          flushParagraph();
-          flushList();
-          html.push('<blockquote><p>' + renderMarkdownInline(quote[1]) + '</p></blockquote>');
-          return;
-        }
-
-        var unordered = line.match(/^[-*+]\s+(.+)$/);
-        if (unordered) {
-          flushParagraph();
-          if (listType !== "ul") {
-            flushList();
-            listType = "ul";
-            html.push("<ul>");
-          }
-          html.push('<li>' + renderMarkdownInline(unordered[1]) + '</li>');
-          return;
-        }
-
-        var ordered = line.match(/^\d+\.\s+(.+)$/);
-        if (ordered) {
-          flushParagraph();
-          if (listType !== "ol") {
-            flushList();
-            listType = "ol";
-            html.push("<ol>");
-          }
-          html.push('<li>' + renderMarkdownInline(ordered[1]) + '</li>');
-          return;
-        }
-
-        flushList();
-        paragraph.push(line.trim());
-      });
-
-      if (inCode) html.push('<pre><code>' + esc(codeLines.join("\n")) + '</code></pre>');
-      flushParagraph();
-      flushList();
-      return html.join("");
-    }
-
-    async function api(path, options) {
-      var init = options || {};
-      init.credentials = "include";
-      init.headers = Object.assign({ "content-type": "application/json" }, init.headers || {});
-      var response = await fetch(path, init);
-      var text = await response.text();
-      var data = text ? JSON.parse(text) : {};
-      if (!response.ok) {
-        throw new Error(data.error || "请求失败");
-      }
-      return data;
-    }
-
-    async function init() {
-      try {
-        var data = await api("/api/me");
-        state.user = data.user;
-        state.content = data.content;
-        await loadAdminData();
-      } catch (error) {
-        state.user = null;
-      }
-      render();
-    }
-
-    function render() {
-      if (!state.user) {
-        root.innerHTML = renderLogin();
-        bindLogin();
-        return;
-      }
-      root.innerHTML = renderApp();
-      bindApp();
-    }
-
-    function renderLogin() {
-      return [
-        '<main class="login">',
-        '<section class="login-panel">',
-        '<h1>订阅面板</h1>',
-        '<form id="loginForm">',
-        '<label>用户名<input name="username" autocomplete="username"></label><br>',
-        '<label>密码<input name="password" type="password" autocomplete="current-password"></label>',
-        '<div class="actions"><button class="primary" type="submit">登录</button></div>',
-        '<div id="loginMsg" class="message error"></div>',
-        '</form>',
-        '</section>',
-        '</main>'
-      ].join("");
-    }
-
-    function renderApp() {
-      return [
-        '<div class="app">',
-        '<header class="topbar">',
-        '<div class="brand">订阅面板</div>',
-        '<div class="userbar"><span>' + esc(state.user.username) + '</span><button id="logoutBtn">退出</button></div>',
-        '</header>',
-        '<div class="layout">',
-        renderNav(),
-        '<main class="content">',
-        renderMessage(),
-        renderActiveTab(),
-        '</main>',
-        '</div>',
-        '</div>'
-      ].join("");
-    }
-
-    function renderNav() {
-      var tabs = [
-        ["generate", "生成订阅"],
-        ["nodes", "节点展示"]
-      ];
-      if (state.user.isAdmin) {
-        tabs.push(["users", "用户"]);
-        tabs.push(["content", "展示内容"]);
-        tabs.push(["ipv6", "IPv6 映射"]);
-        tabs.push(["prefixes", "订阅前缀"]);
-      }
-      return '<nav class="nav">' + tabs.map(function(tab) {
-        return '<button data-tab="' + tab[0] + '" class="' + (state.activeTab === tab[0] ? "active" : "") + '">' + tab[1] + '</button>';
-      }).join("") + '</nav>';
-    }
-
-    function renderMessage() {
-      if (state.error) return '<div class="panel message error">' + esc(state.error) + '</div>';
-      if (state.message) return '<div class="panel message ok">' + esc(state.message) + '</div>';
-      return "";
-    }
-
-    function renderActiveTab() {
-      if (state.activeTab === "nodes") return renderNodesTab();
-      if (state.activeTab === "users") return renderUsersTab();
-      if (state.activeTab === "content") return renderContentTab();
-      if (state.activeTab === "ipv6") return renderIpv6Tab();
-      if (state.activeTab === "prefixes") return renderPrefixesTab();
-      return renderGenerateTab();
-    }
-
-    function renderGenerateTab() {
-      var content = state.content || {};
-      var showGenerateButton = content.showGenerateButton !== false;
-      var showSubscriptionLinkButton = content.showSubscriptionLinkButton !== false;
-      var homeButtons = [];
-      if (showGenerateButton) {
-        homeButtons.push('<button id="generateBtn" class="primary">生成订阅文件</button>');
-      }
-      if (showSubscriptionLinkButton) {
-        homeButtons.push('<button id="subscriptionLinkBtn" class="' + (showGenerateButton ? "" : "primary") + '">订阅链接</button>');
-      }
-      var sources = state.sources.map(function(item) {
-        return '<tr><td>' + esc(item.name) + '</td><td>' + (item.ok ? '<span class="ok">成功</span>' : '<span class="error">失败</span>') + '</td><td>' + esc(item.nodes) + '</td><td>' + esc(item.error || "") + '</td></tr>';
-      }).join("");
-      var sourceHead = '<tr><th>名称</th><th>状态</th><th>节点数</th><th>错误</th></tr>';
-      return [
-        '<section class="panel">',
-        '<h2>订阅</h2>',
-        '<div class="actions">',
-        homeButtons.length ? homeButtons.join("") : '<span class="message">暂无可用操作。</span>',
-        state.yaml ? '<button id="downloadBtn">下载 YAML</button><button id="copyBtn">复制 YAML</button><button id="copyShadowrocketBtn">复制小火箭文本</button>' : '',
-        '</div>',
-        '</section>',
-        state.sources.length ? '<section class="panel"><h2>订阅源</h2><div class="table-scroll"><table><thead>' + sourceHead + '</thead><tbody>' + sources + '</tbody></table></div></section>' : '',
-        state.shadowrocketText ? '<section class="panel"><h2>小火箭</h2>' + (state.shadowrocketQrDataUrl ? '<img alt="小火箭二维码" src="' + esc(state.shadowrocketQrDataUrl) + '" style="width: min(260px, 100%); height: auto; border: 1px solid var(--line); border-radius: 8px; background: #fff; padding: 8px;">' : '') + (state.shadowrocketQrError ? '<div class="message error">' + esc(state.shadowrocketQrError) + '</div>' : '') + '<div class="message">已合并 ' + esc(state.shadowrocketLinkCount) + ' 个节点链接，当前模式：' + (state.shadowrocketUseBase64 ? 'Base64' : '原始链接') + '。</div><textarea id="shadowrocketBox" readonly>' + esc(state.shadowrocketText) + '</textarea></section>' : '',
-        state.yaml ? '<section class="panel"><h2>YAML</h2><textarea id="yamlBox" readonly>' + esc(state.yaml) + '</textarea></section>' : ''
-      ].join("");
-    }
-
-    function renderNodesTab() {
-      var content = state.content || {};
-      var textTitle = content.textTitle || "节点文字";
-      var tableTitle = content.tableTitle || "节点表格";
-      return [
-        '<section class="panel">',
-        '<h2>' + esc(textTitle) + '</h2>',
-        '<div class="markdown-content">' + renderMarkdown(content.text || "") + '</div>',
-        '</section>',
-        '<section class="panel">',
-        '<h2>' + esc(tableTitle) + '</h2>',
-        renderReadonlyTable(content.table || { columns: [], rows: [] }),
-        '</section>'
-      ].join("");
-    }
-
-    function renderReadonlyTable(table) {
-      var columns = table.columns || [];
-      var rows = table.rows || [];
-      var head = '<th>节点</th>' + columns.map(function(col) { return '<th>' + esc(col) + '</th>'; }).join("");
-      var body = rows.map(function(row) {
-        return '<tr><td>' + esc(row.name) + '</td>' + columns.map(function(_, index) {
-          return '<td>' + esc((row.cells || [])[index] || "") + '</td>';
-        }).join("") + '</tr>';
-      }).join("");
-      return '<div class="table-scroll"><table><thead><tr>' + head + '</tr></thead><tbody>' + body + '</tbody></table></div>';
-    }
-
-    function renderUsersTab() {
-      var rows = state.admin.users.map(function(user) {
-        return [
-          '<tr data-user-id="' + user.id + '">',
-          '<td>' + user.id + '</td>',
-          '<td><input class="compact-input user-username" value="' + esc(user.username) + '"></td>',
-          '<td><input class="compact-input user-sub" value="' + esc(user.subscription_username || "") + '"></td>',
-          '<td><input class="compact-input user-password" type="password" placeholder="留空不改"></td>',
-          '<td><input class="inline-check user-admin" type="checkbox" ' + (user.is_admin ? "checked" : "") + '></td>',
-          '<td><input class="inline-check user-active" type="checkbox" ' + (user.is_active ? "checked" : "") + '></td>',
-          '<td><button class="save-user">保存</button> <button class="danger delete-user">删除</button></td>',
-          '</tr>'
-        ].join("");
-      }).join("");
-      return [
-        '<section class="panel">',
-        '<h2>注册新用户</h2>',
-        '<div class="grid">',
-        '<label>用户名<input id="newUsername"></label>',
-        '<label>订阅用户名<input id="newSubUsername"></label>',
-        '<label>密码<input id="newPassword" type="password"></label>',
-        '<label>管理员 <span><input id="newIsAdmin" class="inline-check" type="checkbox">是</span></label>',
-        '</div>',
-        '<div class="actions"><button id="createUserBtn" class="primary">创建用户</button></div>',
-        '</section>',
-        '<section class="panel">',
-        '<h2>用户列表</h2>',
-        '<div class="table-scroll"><table><thead><tr><th>ID</th><th>用户名</th><th>订阅用户名</th><th>新密码</th><th>管理员</th><th>启用</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div>',
-        '</section>'
-      ].join("");
-    }
-
-    function renderContentTab() {
-      return [
-        '<section class="panel">',
-        '<h2>小火箭输出</h2>',
-        '<label><span><input id="shadowrocketUseBase64" class="inline-check" type="checkbox" ' + (state.admin.shadowrocketUseBase64 ? "checked" : "") + '>使用 Base64 编码生成二维码和复制文本</span></label>',
-        '</section>',
-        '<section class="panel">',
-        '<h2>主页按钮</h2>',
-        '<div class="grid">',
-        '<label>订阅链接前缀<input id="subscriptionLinkPrefix" placeholder="https://example.com/sub/" value="' + esc(state.admin.subscriptionLinkPrefix) + '"></label>',
-        '<label>显示生成订阅按钮 <span><input id="showGenerateButton" class="inline-check" type="checkbox" ' + (state.admin.showGenerateButton ? "checked" : "") + '>是</span></label>',
-        '<label>显示订阅链接按钮 <span><input id="showSubscriptionLinkButton" class="inline-check" type="checkbox" ' + (state.admin.showSubscriptionLinkButton ? "checked" : "") + '>是</span></label>',
-        '</div>',
-        '</section>',
-        '<section class="panel">',
-        '<h2>文字区域</h2>',
-        '<label>展示标题<input id="contentTextTitle" value="' + esc(state.admin.contentTextTitle) + '"></label><br>',
-        '<div class="markdown-tools">',
-        '<div class="grid">',
-        '<label>图片地址<input id="markdownImageUrl" placeholder="https://example.com/image.png"></label>',
-        '<label>图片说明<input id="markdownImageAlt" placeholder="可选"></label>',
-        '</div>',
-        '<div class="actions">',
-        '<button id="insertImageUrlBtn" type="button">插入图片链接</button>',
-        '<button id="pickImageBtn" type="button">上传图片</button>',
-        '<input id="markdownImageFile" class="hidden-file" type="file" accept="image/png,image/jpeg,image/gif,image/webp">',
-        '</div>',
-        '</div>',
-        '<textarea id="contentText">' + esc(state.admin.contentText) + '</textarea>',
-        '</section>',
-        '<section class="panel">',
-        '<h2>表格区域</h2>',
-        '<label>展示标题<input id="contentTableTitle" value="' + esc(state.admin.contentTableTitle) + '"></label><br>',
-        renderEditableTable(),
-        '<div class="actions">',
-        '<button id="addColumnBtn">添加列</button>',
-        '<button id="addRowBtn">添加行</button>',
-        '<button id="saveContentBtn" class="primary">保存展示内容</button>',
-        '</div>',
-        '</section>'
-      ].join("");
-    }
-
-    function renderEditableTable() {
-      var table = state.admin.contentTable || { columns: [], rows: [] };
-      var columns = table.columns || [];
-      var rows = table.rows || [];
-      var head = '<th>行名称</th>' + columns.map(function(col, index) {
-        return '<th><input class="compact-input col-name" data-col="' + index + '" value="' + esc(col) + '"><button class="danger remove-col" data-col="' + index + '">删除列</button></th>';
-      }).join("") + '<th></th>';
-      var body = rows.map(function(row, rowIndex) {
-        var cells = columns.map(function(_, colIndex) {
-          return '<td><input class="compact-input cell-value" data-row="' + rowIndex + '" data-col="' + colIndex + '" value="' + esc((row.cells || [])[colIndex] || "") + '"></td>';
-        }).join("");
-        return '<tr><td><input class="compact-input row-name" data-row="' + rowIndex + '" value="' + esc(row.name || "") + '"></td>' + cells + '<td><button class="danger remove-row" data-row="' + rowIndex + '">删除行</button></td></tr>';
-      }).join("");
-      return '<div class="table-scroll"><table><thead><tr>' + head + '</tr></thead><tbody>' + body + '</tbody></table></div>';
-    }
-
-    function renderIpv6Tab() {
-      return [
-        '<section class="panel">',
-        '<h2>IPv6 映射表</h2>',
-        '<textarea id="mappingText">' + esc(state.admin.mappingText) + '</textarea>',
-        '<div class="actions"><button id="saveMappingBtn" class="primary">保存 IPv6 映射</button></div>',
-        '</section>'
-      ].join("");
-    }
-
-    function renderPrefixesTab() {
-      var rows = state.admin.prefixes.map(function(prefix) {
-        return [
-          '<tr data-prefix-id="' + prefix.id + '">',
-          '<td><input class="compact-input prefix-name" value="' + esc(prefix.name) + '"></td>',
-          '<td><input class="compact-input prefix-url" value="' + esc(prefix.url_prefix) + '"></td>',
-          '<td><input class="compact-input prefix-sort" type="number" value="' + esc(prefix.sort_order) + '"></td>',
-          '<td><input class="inline-check prefix-enabled" type="checkbox" ' + (prefix.enabled ? "checked" : "") + '></td>',
-          '<td><button class="save-prefix">保存</button> <button class="danger delete-prefix">删除</button></td>',
-          '</tr>'
-        ].join("");
-      }).join("");
-      return [
-        '<section class="panel">',
-        '<h2>新增前缀</h2>',
-        '<div class="grid">',
-        '<label>名称<input id="newPrefixName"></label>',
-        '<label>前缀<input id="newPrefixUrl" placeholder="https://example.com/sub/"></label>',
-        '<label>排序<input id="newPrefixSort" type="number" value="0"></label>',
-        '<label>启用 <span><input id="newPrefixEnabled" class="inline-check" type="checkbox" checked>是</span></label>',
-        '</div>',
-        '<div class="actions"><button id="createPrefixBtn" class="primary">创建前缀</button></div>',
-        '</section>',
-        '<section class="panel">',
-        '<h2>前缀列表</h2>',
-        '<div class="table-scroll"><table><thead><tr><th>名称</th><th>前缀</th><th>排序</th><th>启用</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div>',
-        '</section>'
-      ].join("");
-    }
-
-    function bindLogin() {
-      document.getElementById("loginForm").addEventListener("submit", async function(event) {
-        event.preventDefault();
-        var form = new FormData(event.currentTarget);
-        try {
-          var data = await api("/api/login", {
-            method: "POST",
-            body: JSON.stringify({ username: form.get("username"), password: form.get("password") })
-          });
-          state.user = data.user;
-          state.error = "";
-          await loadAdminData();
-          var me = await api("/api/me");
-          state.content = me.content;
-          render();
-        } catch (error) {
-          document.getElementById("loginMsg").textContent = error.message;
-        }
-      });
-    }
-
-    function bindApp() {
-      document.getElementById("logoutBtn").addEventListener("click", async function() {
-        await api("/api/logout", { method: "POST", body: "{}" });
-        state.user = null;
-        render();
-      });
-
-      document.querySelectorAll("[data-tab]").forEach(function(button) {
-        button.addEventListener("click", function() {
-          state.activeTab = button.getAttribute("data-tab");
-          state.message = "";
-          state.error = "";
-          render();
-        });
-      });
-
-      var generateBtn = document.getElementById("generateBtn");
-      if (generateBtn) generateBtn.addEventListener("click", generateSubscription);
-      var subscriptionLinkBtn = document.getElementById("subscriptionLinkBtn");
-      if (subscriptionLinkBtn) subscriptionLinkBtn.addEventListener("click", openSubscriptionLink);
-      var downloadBtn = document.getElementById("downloadBtn");
-      if (downloadBtn) downloadBtn.addEventListener("click", downloadYaml);
-      var copyBtn = document.getElementById("copyBtn");
-      if (copyBtn) copyBtn.addEventListener("click", copyYaml);
-      var copyShadowrocketBtn = document.getElementById("copyShadowrocketBtn");
-      if (copyShadowrocketBtn) copyShadowrocketBtn.addEventListener("click", copyShadowrocket);
-
-      bindUsers();
-      bindContent();
-      bindIpv6();
-      bindPrefixes();
-    }
-
-    async function loadAdminData() {
-      if (!state.user || !state.user.isAdmin) return;
-      var users = await api("/api/admin/users");
-      var content = await api("/api/admin/content");
-      var mapping = await api("/api/admin/ipv6-mappings");
-      var prefixes = await api("/api/admin/prefixes");
-      state.admin.users = users.users;
-      state.admin.contentTextTitle = content.textTitle || "节点文字";
-      state.admin.contentTableTitle = content.tableTitle || "节点表格";
-      state.admin.contentText = content.text;
-      state.admin.contentTable = content.table;
-      state.admin.shadowrocketUseBase64 = !!content.shadowrocketUseBase64;
-      state.admin.subscriptionLinkPrefix = content.subscriptionLinkPrefix || "";
-      state.admin.showGenerateButton = content.showGenerateButton !== false;
-      state.admin.showSubscriptionLinkButton = content.showSubscriptionLinkButton !== false;
-      state.admin.mappingText = JSON.stringify(mapping.mapping, null, 2);
-      state.admin.prefixes = prefixes.prefixes;
-    }
-
-    async function refreshMe() {
-      var data = await api("/api/me");
-      state.user = data.user;
-      state.content = data.content;
-    }
-
-    function openSubscriptionLink() {
-      var prefix = state.content && state.content.subscriptionLinkPrefix ? state.content.subscriptionLinkPrefix : "";
-      if (!prefix) {
-        state.error = "管理员尚未配置订阅链接前缀。";
-        state.message = "";
-        render();
-        return;
-      }
-      var username = state.user.subscriptionUsername || state.user.username;
-      window.location.href = buildUserSubscriptionLink(prefix, username);
-    }
-
-    function buildUserSubscriptionLink(prefix, username) {
-      var encoded = encodeURIComponent(username || "");
-      return prefix.indexOf("{username}") >= 0 ? prefix.replaceAll("{username}", encoded) : prefix + encoded;
-    }
-
-    async function generateSubscription() {
-      setBusy("generateBtn", true);
-      state.error = "";
-      state.message = "正在生成订阅文件...";
-      render();
-      try {
-        var data = await api("/api/generate", { method: "POST", body: "{}" });
-        state.yaml = data.yaml;
-        state.nodeCount = data.nodeCount;
-        state.sources = data.sources;
-        state.shadowrocketText = data.shadowrocketText || "";
-        state.shadowrocketQrDataUrl = data.shadowrocketQrDataUrl || "";
-        state.shadowrocketQrError = data.shadowrocketQrError || "";
-        state.shadowrocketLinkCount = data.shadowrocketLinkCount || 0;
-        state.shadowrocketUseBase64 = !!data.shadowrocketUseBase64;
-        state.message = "订阅已生成，共 " + data.nodeCount + " 个节点。";
-      } catch (error) {
-        state.error = error.message;
-        state.message = "";
-      }
-      render();
-    }
-
-    function downloadYaml() {
-      var blob = new Blob([state.yaml], { type: "text/yaml;charset=utf-8" });
-      var url = URL.createObjectURL(blob);
-      var link = document.createElement("a");
-      link.href = url;
-      link.download = "subscription.yaml";
-      link.click();
-      URL.revokeObjectURL(url);
-    }
-
-    async function writeClipboardText(text) {
-      if (!text) throw new Error("没有可复制的内容。");
-      if (navigator.clipboard && window.isSecureContext) {
-        try {
-          await navigator.clipboard.writeText(text);
-          return;
-        } catch (error) {
-          // Fall back below for HTTP/IP access or stricter browser settings.
-        }
-      }
-
-      var textarea = document.createElement("textarea");
-      textarea.value = text;
-      textarea.setAttribute("readonly", "");
-      textarea.style.position = "fixed";
-      textarea.style.left = "-9999px";
-      textarea.style.top = "0";
-      document.body.appendChild(textarea);
-      textarea.focus();
-      textarea.select();
-      textarea.setSelectionRange(0, textarea.value.length);
-      var copied = document.execCommand("copy");
-      document.body.removeChild(textarea);
-      if (!copied) {
-        throw new Error("浏览器阻止了自动复制，请手动选中文本复制。");
-      }
-    }
-
-    async function copyYaml() {
-      try {
-        await writeClipboardText(state.yaml);
-        state.message = "YAML 已复制。";
-        state.error = "";
-      } catch (error) {
-        state.error = error.message;
-      }
-      render();
-    }
-
-    async function copyShadowrocket() {
-      try {
-        await writeClipboardText(state.shadowrocketText || "");
-        state.message = state.shadowrocketUseBase64 ? "小火箭 Base64 已复制。" : "节点链接已复制。";
-        state.error = "";
-      } catch (error) {
-        state.error = error.message;
-      }
-      render();
-    }
-
-    function bindUsers() {
-      var createBtn = document.getElementById("createUserBtn");
-      if (createBtn) createBtn.addEventListener("click", async function() {
-        try {
-          await api("/api/admin/users", {
-            method: "POST",
-            body: JSON.stringify({
-              username: document.getElementById("newUsername").value,
-              subscriptionUsername: document.getElementById("newSubUsername").value,
-              password: document.getElementById("newPassword").value,
-              isAdmin: document.getElementById("newIsAdmin").checked,
-              isActive: true
-            })
-          });
-          state.message = "用户已创建。";
-          await loadAdminData();
-          render();
-        } catch (error) {
-          state.error = error.message;
-          render();
-        }
-      });
-
-      document.querySelectorAll(".save-user").forEach(function(button) {
-        button.addEventListener("click", async function() {
-          var row = button.closest("tr");
-          var id = row.getAttribute("data-user-id");
-          var password = row.querySelector(".user-password").value;
-          var payload = {
-            username: row.querySelector(".user-username").value,
-            subscriptionUsername: row.querySelector(".user-sub").value,
-            isAdmin: row.querySelector(".user-admin").checked,
-            isActive: row.querySelector(".user-active").checked
-          };
-          if (password) payload.password = password;
-          try {
-            await api("/api/admin/users/" + id, { method: "PATCH", body: JSON.stringify(payload) });
-            state.message = "用户已保存。";
-            await loadAdminData();
-            render();
-          } catch (error) {
-            state.error = error.message;
-            render();
-          }
-        });
-      });
-
-      document.querySelectorAll(".delete-user").forEach(function(button) {
-        button.addEventListener("click", async function() {
-          if (!confirm("确认删除这个用户？")) return;
-          var id = button.closest("tr").getAttribute("data-user-id");
-          try {
-            await api("/api/admin/users/" + id, { method: "DELETE" });
-            state.message = "用户已删除。";
-            await loadAdminData();
-            render();
-          } catch (error) {
-            state.error = error.message;
-            render();
-          }
-        });
-      });
-    }
-
-    function bindContent() {
-      var insertImageUrlBtn = document.getElementById("insertImageUrlBtn");
-      if (insertImageUrlBtn) insertImageUrlBtn.addEventListener("click", function() {
-        syncEditableTable();
-        try {
-          insertMarkdownImage(
-            document.getElementById("markdownImageUrl").value,
-            document.getElementById("markdownImageAlt").value
-          );
-          document.getElementById("markdownImageUrl").value = "";
-          state.message = "图片 Markdown 已插入，记得保存展示内容。";
-          state.error = "";
-          render();
-        } catch (error) {
-          state.error = error.message;
-          render();
-        }
-      });
-
-      var pickImageBtn = document.getElementById("pickImageBtn");
-      var markdownImageFile = document.getElementById("markdownImageFile");
-      if (pickImageBtn && markdownImageFile) {
-        pickImageBtn.addEventListener("click", function() {
-          markdownImageFile.click();
-        });
-        markdownImageFile.addEventListener("change", function() {
-          syncEditableTable();
-          var file = markdownImageFile.files && markdownImageFile.files[0];
-          if (!file) return;
-          if (!["image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"].includes(String(file.type).toLowerCase())) {
-            state.error = "只支持 PNG、JPG、GIF、WebP 图片。";
-            render();
-            return;
-          }
-          if (file.size > 2 * 1024 * 1024) {
-            state.error = "图片不能超过 2MB；请压缩后上传，或使用图片地址。";
-            render();
-            return;
-          }
-          var reader = new FileReader();
-          reader.onload = function() {
-            try {
-              insertMarkdownImage(String(reader.result || ""), document.getElementById("markdownImageAlt").value || file.name);
-              state.message = "图片已插入，记得保存展示内容。";
-              state.error = "";
-            } catch (error) {
-              state.error = error.message;
-            }
-            render();
-          };
-          reader.onerror = function() {
-            state.error = "读取图片失败。";
-            render();
-          };
-          reader.readAsDataURL(file);
-        });
-      }
-
-      var addColumnBtn = document.getElementById("addColumnBtn");
-      if (addColumnBtn) addColumnBtn.addEventListener("click", function() {
-        syncEditableTable();
-        state.admin.contentTable.columns.push("新列");
-        state.admin.contentTable.rows.forEach(function(row) { row.cells.push(""); });
-        render();
-      });
-
-      var addRowBtn = document.getElementById("addRowBtn");
-      if (addRowBtn) addRowBtn.addEventListener("click", function() {
-        syncEditableTable();
-        state.admin.contentTable.rows.push({ name: "新行", cells: state.admin.contentTable.columns.map(function() { return ""; }) });
-        render();
-      });
-
-      document.querySelectorAll(".remove-col").forEach(function(button) {
-        button.addEventListener("click", function() {
-          syncEditableTable();
-          var index = Number(button.getAttribute("data-col"));
-          state.admin.contentTable.columns.splice(index, 1);
-          state.admin.contentTable.rows.forEach(function(row) { row.cells.splice(index, 1); });
-          render();
-        });
-      });
-
-      document.querySelectorAll(".remove-row").forEach(function(button) {
-        button.addEventListener("click", function() {
-          syncEditableTable();
-          state.admin.contentTable.rows.splice(Number(button.getAttribute("data-row")), 1);
-          render();
-        });
-      });
-
-      var saveContentBtn = document.getElementById("saveContentBtn");
-      if (saveContentBtn) saveContentBtn.addEventListener("click", async function() {
-        syncEditableTable();
-        try {
-          var data = await api("/api/admin/content", {
-            method: "PUT",
-            body: JSON.stringify({
-              textTitle: state.admin.contentTextTitle,
-              tableTitle: state.admin.contentTableTitle,
-              text: document.getElementById("contentText").value,
-              table: state.admin.contentTable,
-              shadowrocketUseBase64: state.admin.shadowrocketUseBase64,
-              subscriptionLinkPrefix: state.admin.subscriptionLinkPrefix,
-              showGenerateButton: state.admin.showGenerateButton,
-              showSubscriptionLinkButton: state.admin.showSubscriptionLinkButton
-            })
-          });
-          state.content = data;
-          state.admin.contentTextTitle = data.textTitle;
-          state.admin.contentTableTitle = data.tableTitle;
-          state.admin.contentText = data.text;
-          state.admin.contentTable = data.table;
-          state.admin.shadowrocketUseBase64 = !!data.shadowrocketUseBase64;
-          state.admin.subscriptionLinkPrefix = data.subscriptionLinkPrefix || "";
-          state.admin.showGenerateButton = data.showGenerateButton !== false;
-          state.admin.showSubscriptionLinkButton = data.showSubscriptionLinkButton !== false;
-          state.message = "展示内容已保存。";
-          render();
-        } catch (error) {
-          state.error = error.message;
-          render();
-        }
-      });
-    }
-
-    function insertMarkdownImage(url, alt) {
-      var safeUrl = safeImageUrl(url);
-      if (!safeUrl) {
-        throw new Error("图片地址只支持 http、https、相对路径或图片 data URL。");
-      }
-      var safeAlt = String(alt || "图片").replace(/[\r\n]/g, " ").replace(/\]/g, "\\]");
-      insertIntoContentText("![" + safeAlt + "](" + safeUrl + ")");
-    }
-
-    function insertIntoContentText(value) {
-      var textarea = document.getElementById("contentText");
-      if (!textarea) return;
-      var start = typeof textarea.selectionStart === "number" ? textarea.selectionStart : textarea.value.length;
-      var end = typeof textarea.selectionEnd === "number" ? textarea.selectionEnd : start;
-      var before = textarea.value.slice(0, start);
-      var after = textarea.value.slice(end);
-      var prefix = before && !before.endsWith("\n") ? "\n\n" : "";
-      var suffix = after && !after.startsWith("\n") ? "\n\n" : "\n";
-      var insert = prefix + value + suffix;
-      textarea.value = before + insert + after;
-      state.admin.contentText = textarea.value;
-      textarea.focus();
-      var cursor = before.length + insert.length;
-      textarea.selectionStart = cursor;
-      textarea.selectionEnd = cursor;
-    }
-
-    function syncEditableTable() {
-      var textTitle = document.getElementById("contentTextTitle");
-      if (textTitle) state.admin.contentTextTitle = textTitle.value;
-      var tableTitle = document.getElementById("contentTableTitle");
-      if (tableTitle) state.admin.contentTableTitle = tableTitle.value;
-      var text = document.getElementById("contentText");
-      if (text) state.admin.contentText = text.value;
-      var useBase64 = document.getElementById("shadowrocketUseBase64");
-      if (useBase64) state.admin.shadowrocketUseBase64 = useBase64.checked;
-      var subscriptionLinkPrefix = document.getElementById("subscriptionLinkPrefix");
-      if (subscriptionLinkPrefix) state.admin.subscriptionLinkPrefix = subscriptionLinkPrefix.value;
-      var showGenerateButton = document.getElementById("showGenerateButton");
-      if (showGenerateButton) state.admin.showGenerateButton = showGenerateButton.checked;
-      var showSubscriptionLinkButton = document.getElementById("showSubscriptionLinkButton");
-      if (showSubscriptionLinkButton) state.admin.showSubscriptionLinkButton = showSubscriptionLinkButton.checked;
-      document.querySelectorAll(".col-name").forEach(function(input) {
-        state.admin.contentTable.columns[Number(input.getAttribute("data-col"))] = input.value;
-      });
-      document.querySelectorAll(".row-name").forEach(function(input) {
-        state.admin.contentTable.rows[Number(input.getAttribute("data-row"))].name = input.value;
-      });
-      document.querySelectorAll(".cell-value").forEach(function(input) {
-        var row = Number(input.getAttribute("data-row"));
-        var col = Number(input.getAttribute("data-col"));
-        state.admin.contentTable.rows[row].cells[col] = input.value;
-      });
-    }
-
-    function bindIpv6() {
-      var saveMappingBtn = document.getElementById("saveMappingBtn");
-      if (!saveMappingBtn) return;
-      saveMappingBtn.addEventListener("click", async function() {
-        try {
-          var mapping = JSON.parse(document.getElementById("mappingText").value);
-          var data = await api("/api/admin/ipv6-mappings", { method: "PUT", body: JSON.stringify({ mapping: mapping }) });
-          state.admin.mappingText = JSON.stringify(data.mapping, null, 2);
-          state.message = "IPv6 映射已保存。";
-          render();
-        } catch (error) {
-          state.error = error.message;
-          render();
-        }
-      });
-    }
-
-    function bindPrefixes() {
-      var createBtn = document.getElementById("createPrefixBtn");
-      if (createBtn) createBtn.addEventListener("click", async function() {
-        try {
-          await api("/api/admin/prefixes", {
-            method: "POST",
-            body: JSON.stringify({
-              name: document.getElementById("newPrefixName").value,
-              urlPrefix: document.getElementById("newPrefixUrl").value,
-              sortOrder: Number(document.getElementById("newPrefixSort").value || 0),
-              enabled: document.getElementById("newPrefixEnabled").checked
-            })
-          });
-          state.message = "前缀已创建。";
-          await loadAdminData();
-          render();
-        } catch (error) {
-          state.error = error.message;
-          render();
-        }
-      });
-
-      document.querySelectorAll(".save-prefix").forEach(function(button) {
-        button.addEventListener("click", async function() {
-          var row = button.closest("tr");
-          var id = row.getAttribute("data-prefix-id");
-          try {
-            await api("/api/admin/prefixes/" + id, {
-              method: "PATCH",
-              body: JSON.stringify({
-                name: row.querySelector(".prefix-name").value,
-                urlPrefix: row.querySelector(".prefix-url").value,
-                sortOrder: Number(row.querySelector(".prefix-sort").value || 0),
-                enabled: row.querySelector(".prefix-enabled").checked
-              })
-            });
-            state.message = "前缀已保存。";
-            await loadAdminData();
-            render();
-          } catch (error) {
-            state.error = error.message;
-            render();
-          }
-        });
-      });
-
-      document.querySelectorAll(".delete-prefix").forEach(function(button) {
-        button.addEventListener("click", async function() {
-          if (!confirm("确认删除这个前缀？")) return;
-          var id = button.closest("tr").getAttribute("data-prefix-id");
-          try {
-            await api("/api/admin/prefixes/" + id, { method: "DELETE" });
-            state.message = "前缀已删除。";
-            await loadAdminData();
-            render();
-          } catch (error) {
-            state.error = error.message;
-            render();
-          }
-        });
-      });
-    }
-
-    function setBusy(id, busy) {
-      var button = document.getElementById(id);
-      if (button) button.disabled = busy;
-    }
-
-    init();
-  </script>
-</body>
-</html>`;

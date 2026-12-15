@@ -4,9 +4,9 @@
 
 ## 功能结构
 
-- 前端页面由 Worker 直接返回，不需要单独的 Pages 构建。
+- 前端位于 `web/`，通过 Workers Static Assets 分发，不需要独立 Pages 或前端构建。
 - D1 保存用户、登录会话、展示文字、展示表格、IPv6 映射、VPS 订阅前缀。
-- `ADMIN_USERNAME` 和 `ADMIN_PASSWORD` 只用于首次创建管理员：当 D1 里没有任何用户时，Worker 会自动创建第一个管理员。
+- `ADMIN_USERNAME` 和 `ADMIN_PASSWORD` 只用于首次创建管理员：当 D1 里没有任何用户时，首次登录请求会自动创建第一个管理员。
 - 订阅链接生成规则：如果前缀里包含 `{username}`，会替换成用户的订阅用户名；否则使用 `前缀 + 订阅用户名`。
 
 ## 1. 安装依赖
@@ -125,12 +125,12 @@ npm run deploy
 
 ## 8. 后台配置顺序
 
-1. 用首次管理员登录。
-2. 进入“用户”，修改管理员密码，创建普通用户。
-3. 进入“订阅前缀”，添加 VPS 订阅链接前缀。
-4. 进入“IPv6 映射”，维护 IPv4 到 IPv6 数组的 JSON。
-5. 进入“展示内容”，编辑文字区域和表格区域。
-6. 普通用户登录后点击“生成订阅文件”即可生成 YAML。
+1. 管理员登录后，在“用户管理”创建或修改用户。
+2. 进入“展示内容 → 主页按钮”，填写订阅链接前缀。
+3. 编辑节点说明和表格后保存。
+4. 普通用户登录后，首页固定显示一个“订阅链接”入口。
+
+旧的 IPv6 映射、订阅前缀表、生成接口及开关配置仍保留在数据库中，兼容旧客户端和回滚。新版页面不会使用这些开关，也不会请求旧订阅生成接口。
 
 ## 9. 订阅前缀示例
 
@@ -161,3 +161,24 @@ https://example.com/api/sub?user=alice
 ## 10. 模板
 
 Worker 使用 `template.yaml` 作为 Clash/Mihomo 模板。它来自根目录的 `example.yaml`，部署时会一起打包。需要调整规则、DNS、proxy-groups 时，编辑 `worker/template.yaml`。
+
+## 11. 已部署用户的无损升级
+
+不要重新创建 D1、不要删除表、不要重新执行初始化 SQL。保留现有 Wrangler 中的数据库绑定 DB、database_id、Worker 名称、域名及 Secrets。
+
+在原有仓库升级后，从 worker 目录执行：
+
+```bash
+npm ci
+npm run typecheck
+npm run check:frontend
+npm test
+npm run check:deploy
+npm run deploy
+````
+
+升级不包含数据库迁移。建议部署前在 D1 控制台确认 Time Travel 恢复点，或者导出备份到受保护的本地路径。备份可能含密码哈希、会话与订阅配置，不得上传 GitHub。
+
+若使用 Cloudflare Git 集成，根目录保持 worker，部署命令保持 npm run deploy（或 npx wrangler deploy）。新版使用 wrangler.toml 的 [assets] 配置，不能仅复制 index.ts 到在线编辑器而遗漏 web/。
+
+部署后确认原账户可登录、首页仅有订阅链接按钮、订阅链接前缀与原值相同、节点展示和用户管理正常。若需回滚，回滚 Worker 版本即可；旧表和配置未被删除。动态接口仍为 no-store，静态资源由 Cloudflare 分发。
