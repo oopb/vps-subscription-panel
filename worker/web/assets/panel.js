@@ -65,7 +65,7 @@ const paths={nodes:"/api/nodes",users:"/api/admin/users",content:"/api/admin/con
 async function openPage(page){
   if(savingEpoch===epoch){notice("正在保存，请稍候");return}
   if(!tabs.some(t=>t.id===page&&(!t.admin||state.user.isAdmin)))return;
-  state.page=page;const nav=++navigation, generation=epoch;notice();showPage();window.scrollTo({top:0,behavior:"instant"});
+  state.page=page;const nav=++navigation, generation=epoch;notice();showPage();window.scrollTo({top:0,behavior:"auto"});
   if(!paths[page]||state[page]!==null)return;
   try{
     if(!pending.has(page)){const p=api(paths[page]);pending.set(page,p);p.finally(()=>{if(pending.get(page)===p)pending.delete(page)}).catch(()=>{})}
@@ -144,8 +144,8 @@ function markDirty(change=true){if(change)state.dirty=true;const el=document.get
 function editableTable(){
   const table=state.draft.table,el=document.getElementById("editable");
   const oldScroll=el.querySelector(".table-wrap")?.scrollLeft||0;
-  const minWidth=176+table.columns.length*152+74;
-  el.innerHTML='<div class="table-wrap" tabindex="0" aria-label="节点表格编辑区"><table class="editable" style="min-width:'+minWidth+'px"><colgroup><col style="width:176px">'+table.columns.map(()=>'<col>').join("")+'<col style="width:74px"></colgroup><thead><tr><th>节点名称</th>'+table.columns.map((c,i)=>'<th><div class="column-controls"><input aria-label="列名" data-col="'+i+'" value="'+esc(c)+'"><button type="button" class="danger" data-delete-col="'+i+'" title="删除列" aria-label="删除第 '+(i+1)+' 列">×</button></div></th>').join("")+'<th>操作</th></tr></thead><tbody>'+table.rows.map((row,i)=>'<tr><td><textarea rows="2" aria-label="节点名称" data-name="'+i+'">'+esc(row.name)+'</textarea></td>'+table.columns.map((_,j)=>'<td><textarea rows="2" aria-label="单元格" data-cell="'+i+','+j+'">'+esc(row.cells[j]||"")+'</textarea></td>').join("")+'<td><button type="button" class="danger" data-delete-row="'+i+'" title="删除行" aria-label="删除第 '+(i+1)+' 行">删除</button></td></tr>').join("")+'</tbody></table></div>';
+  const minWidth=176+table.columns.length*152+84;
+  el.innerHTML='<div class="table-wrap" tabindex="0" aria-label="节点表格编辑区"><table class="editable" style="min-width:'+minWidth+'px"><colgroup><col style="width:176px">'+table.columns.map(()=>'<col>').join("")+'<col style="width:84px"></colgroup><thead><tr><th>节点名称</th>'+table.columns.map((c,i)=>'<th><div class="column-controls"><input aria-label="列名" data-col="'+i+'" value="'+esc(c)+'"><button type="button" class="danger" data-delete-col="'+i+'" title="删除列" aria-label="删除第 '+(i+1)+' 列">×</button></div></th>').join("")+'<th>操作</th></tr></thead><tbody>'+table.rows.map((row,i)=>'<tr><td><textarea rows="2" aria-label="节点名称" data-name="'+i+'">'+esc(row.name)+'</textarea></td>'+table.columns.map((_,j)=>'<td><textarea rows="2" aria-label="单元格" data-cell="'+i+','+j+'">'+esc(row.cells[j]||"")+'</textarea></td>').join("")+'<td><button type="button" class="danger" data-delete-row="'+i+'" title="删除行" aria-label="删除第 '+(i+1)+' 行">删除</button></td></tr>').join("")+'</tbody></table></div>';
   el.querySelector(".table-wrap").scrollLeft=oldScroll;
   el.querySelectorAll("[data-col]").forEach(i=>i.oninput=()=>{table.columns[Number(i.dataset.col)]=i.value;markDirty()});
   el.querySelectorAll("[data-name]").forEach(i=>i.oninput=()=>{table.rows[Number(i.dataset.name)].name=i.value;markDirty()});
