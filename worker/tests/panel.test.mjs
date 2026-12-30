@@ -37,3 +37,19 @@ test("optional cleanup preserves all active account and display data",()=>{const
 test("fresh VPS schema contains no retired tables or settings",()=>{const db=new Database(":memory:");db.exec(readFileSync("src/schema.sql","utf8"));assert.equal(db.prepare("SELECT name FROM sqlite_master WHERE name='subscription_prefixes'").get(),undefined);assert.deepEqual(db.prepare("SELECT key FROM settings ORDER BY key").all().map(r=>r.key),["home_subscription_link_prefix","node_display_table","node_display_table_title","node_display_text","node_display_text_title"]);db.close()});
 
 test("incomplete display update is rejected rather than overwriting existing data",async()=>{const f=fixture();const r=await f.req("/api/admin/content","admin-session","PUT",{table:{columns:[],rows:[]}});assert.equal(r.status,400);assert.equal((await(await f.req("/api/nodes","user-session")).json()).text,"**原有节点说明**");f.db.close()});
+
+test("node name placement round-trips with reordered cells and defaults safely for old or invalid tables",async()=>{
+  const f=fixture();
+  try{
+    const old=await(await f.req("/api/admin/content","admin-session")).json();
+    assert.equal(old.table.nameColumnIndex,undefined);
+    const table={columns:["同名","同名"],rows:[{name:"B",cells:["2","1"]},{name:"A",cells:["4","3"]}]};
+    for(const index of [2,1,0,-1,3,1.5,"1"]){
+      const r=await f.req("/api/admin/content","admin-session","PUT",{...old,table:{...table,nameColumnIndex:index}});
+      assert.equal(r.status,200);
+      const expected=index===1||index===2?{...table,nameColumnIndex:index}:table;
+      assert.deepEqual((await r.json()).table,expected);
+      assert.deepEqual((await(await f.req("/api/nodes","user-session")).json()).table,expected);
+    }
+  }finally{f.db.close()}
+});

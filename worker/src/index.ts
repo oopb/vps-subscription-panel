@@ -24,6 +24,7 @@ type SessionUser = {
 };
 
 type DisplayTable = {
+  nameColumnIndex?: number;
   columns: string[];
   rows: Array<{ name: string; cells: string[] }>;
 };
@@ -441,7 +442,11 @@ function normalizeDisplayTable(value: unknown): DisplayTable {
   const columns = Array.isArray(value.columns) ? value.columns.map((item) => String(item).trim()) : [];
   const safeColumns = Array.isArray(value.columns) ? columns.slice(0, 30) : DEFAULT_TABLE.columns;
   const rows = Array.isArray(value.rows) ? value.rows : [];
+  const nameIndex = value.nameColumnIndex;
   return {
+    // Existing tables place the separate node name before all custom columns.
+    ...(typeof nameIndex === "number" && Number.isInteger(nameIndex) && nameIndex > 0 && nameIndex <= safeColumns.length
+      ? { nameColumnIndex: nameIndex } : {}),
     columns: safeColumns,
     rows: rows.slice(0, 200).map((row) => {
       const record = isRecord(row) ? row : {};
