@@ -1,6 +1,7 @@
 import { esc, safeImageUrl, renderMarkdown } from "./markdown.js";
 const root = document.getElementById("app");
 const icons = {
+  grip:'<path stroke-width="3" d="M9 5h.01M15 5h.01M9 12h.01M15 12h.01M9 19h.01M15 19h.01"/>',
   brand:'<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01M11 7.5h6M11 16.5h6"/>',
   link:'<path d="M10 13a4 4 0 0 0 6 0l4-4a4 4 0 0 0-6-6l-2 2M14 11a4 4 0 0 0-6 0l-4 4a4 4 0 0 0 6 6l2-2"/>',
   nodes:'<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
@@ -83,10 +84,18 @@ function showPage(){
   if(state.page==="users"){renderUsers(view);return}
   renderContent(view);
 }
+// null represents the node name, which is stored separately from row.cells.
+function columnOrder(table){
+  const order=table.columns.map((_,i)=>i);
+  order.splice(table.nameColumnIndex??0,0,null);
+  return order;
+}
 function readonlyTable(table){
-  const cols=table?.columns||[],rows=table?.rows||[];
-  if(!rows.length)return '<div class="empty">暂无节点信息</div>';
-  return '<div class="table-wrap" tabindex="0" aria-label="节点信息表"><table><thead><tr><th>节点</th>'+cols.map(c=>'<th>'+esc(c)+'</th>').join("")+'</tr></thead><tbody>'+rows.map(row=>'<tr><td>'+esc(row.name)+'</td>'+cols.map((_,i)=>'<td>'+esc(row.cells?.[i]||"")+'</td>').join("")+'</tr>').join("")+'</tbody></table></div>'
+  if(!table?.rows?.length)return '<div class="empty">暂无节点信息</div>';
+  const order=columnOrder(table);
+  const headers=order.map(c=>'<th>'+esc(c===null?"节点":table.columns[c])+'</th>').join("");
+  const rows=table.rows.map(row=>'<tr>'+order.map(c=>'<td>'+esc(c===null?row.name:row.cells[c])+'</td>').join("")+'</tr>').join("");
+  return '<div class="table-wrap" tabindex="0" aria-label="节点信息表"><table><thead><tr>'+headers+'</tr></thead><tbody>'+rows+'</tbody></table></div>'
 }
 function renderUsers(view){
   view.innerHTML=heading("用户管理","管理登录账号、订阅用户名及访问权限。")+'<section class="card"><div class="card-head"><h2>用户列表 <small>（'+state.users.length+'）</small></h2><div class="actions"><input class="search" id="search" placeholder="搜索用户名" aria-label="搜索用户名" value="'+esc(state.search)+'"><button id="new-user" class="primary">＋ 新建用户</button></div></div><div id="users-table"></div></section><dialog id="user-dialog"></dialog>';
@@ -125,7 +134,7 @@ function editUser(user){
 }
 function renderContent(view){
   const d=state.draft;
-  view.innerHTML=heading("展示内容","配置首页订阅入口、节点说明与展示表格。")+'<section class="card stack"><h2>主页按钮</h2><label>订阅链接前缀<input id="prefix" type="text" inputmode="url" placeholder="https://example.com/sub/" value="'+esc(d.subscriptionLinkPrefix||"")+'"></label><small>支持直接拼接订阅用户名，也支持 {username} 占位符。首页仅提供一个订阅入口。</small></section><section class="card stack"><h2>节点说明</h2><label>展示标题<input id="text-title" value="'+esc(d.textTitle||"")+'"></label><div class="actions"><button id="image-url">插入图片链接</button><button id="image-upload">上传小图片</button><input id="image-file" class="hidden" type="file" accept="image/png,image/jpeg,image/gif,image/webp"></div><div class="editor-grid"><label>Markdown<textarea id="text" rows="10">'+esc(d.text||"")+'</textarea></label><div class="stack"><h3>实时预览</h3><div class="preview markdown" id="preview"></div></div></div><small>建议使用外部图片地址；内嵌图片受 D1 容量限制。</small></section><section class="card stack"><h2>节点表格</h2><label>展示标题<input id="table-title" value="'+esc(d.tableTitle||"")+'"></label><div id="editable"></div><small>宽表格可在表格内部左右滚动；长文本可在单元格中换行编辑。</small><div class="actions"><button id="add-row">＋ 添加行</button><button id="add-col">＋ 添加列</button></div></section><div class="actions savebar"><button id="save-content" class="primary">保存展示内容</button><button id="discard">放弃更改</button><span id="dirty" class="muted"></span></div>';
+  view.innerHTML=heading("展示内容","配置首页订阅入口、节点说明与展示表格。")+'<section class="card stack"><h2>主页按钮</h2><label>订阅链接前缀<input id="prefix" type="text" inputmode="url" placeholder="https://example.com/sub/" value="'+esc(d.subscriptionLinkPrefix||"")+'"></label><small>支持直接拼接订阅用户名，也支持 {username} 占位符。首页仅提供一个订阅入口。</small></section><section class="card stack"><h2>节点说明</h2><label>展示标题<input id="text-title" value="'+esc(d.textTitle||"")+'"></label><div class="actions"><button id="image-url">插入图片链接</button><button id="image-upload">上传小图片</button><input id="image-file" class="hidden" type="file" accept="image/png,image/jpeg,image/gif,image/webp"></div><div class="editor-grid"><label>Markdown<textarea id="text" rows="10">'+esc(d.text||"")+'</textarea></label><div class="stack"><h3>实时预览</h3><div class="preview markdown" id="preview"></div></div></div><small>建议使用外部图片地址；内嵌图片受 D1 容量限制。</small></section><section class="card stack"><h2>节点表格</h2><label>展示标题<input id="table-title" value="'+esc(d.tableTitle||"")+'"></label><small>拖动行首或表头的六点手柄调整顺序，点击手柄可指定位置。宽表格可左右滚动。</small><div id="editable"></div><div class="actions"><button id="add-row">＋ 添加行</button><button id="add-col">＋ 添加列</button></div></section><div class="actions savebar"><button id="save-content" class="primary">保存展示内容</button><button id="discard">放弃更改</button><span id="dirty" class="muted"></span></div>';
   const bind=(id,key)=>document.getElementById(id).oninput=e=>{d[key]=e.target.value;markDirty()};
   bind("prefix","subscriptionLinkPrefix");bind("text-title","textTitle");bind("table-title","tableTitle");
   const textarea=document.getElementById("text");let timer;
@@ -141,16 +150,123 @@ function renderContent(view){
   editableTable();markDirty(false);
 }
 function markDirty(change=true){if(change)state.dirty=true;const el=document.getElementById("dirty");if(el)el.textContent=state.dirty?"有未保存的更改":""}
+function moveTableItem(axis,from,to){
+  const table=state.draft.table;
+  const items=axis==="row"?table.rows:columnOrder(table);
+  if(!Number.isInteger(to)||to<0||to>=items.length||to===from)return;
+  items.splice(to,0,items.splice(from,1)[0]);
+  if(axis==="col"){
+    table.nameColumnIndex=items.indexOf(null);
+    const columns=items.filter(c=>c!==null);
+    table.columns=columns.map(c=>table.columns[c]);
+    for(const row of table.rows)row.cells=columns.map(c=>row.cells[c]);
+  }
+  markDirty();
+  editableTable();
+  const handle=document.querySelector('#editable [data-move="'+axis+'"][data-index="'+to+'"]');
+  handle.focus({preventScroll:true});
+  handle.scrollIntoView({block:"nearest",inline:"nearest"});
+}
+function moveHandle(axis,index,count){
+  if(count<2)return "";
+  const label="移动第 "+(index+1)+(axis==="row"?" 行":" 列");
+  return '<button type="button" class="move-handle" draggable="true" data-move="'+axis+'" data-index="'+index+'" aria-label="'+label+'" title="'+label+'（拖动、点击或按方向键）">'+icon("grip")+'</button>';
+}
+function choosePosition(handle,count){
+  const {move:axis,index}=handle.dataset;
+  const unit=axis==="row"?"行":"列";
+  const dialog=document.createElement("dialog");
+  dialog.setAttribute("aria-labelledby","move-title");
+  dialog.innerHTML='<form method="dialog"><h2 id="move-title">'+handle.getAttribute("aria-label")+'</h2>'+
+    '<label>移至第几'+unit+'（1–'+count+'）<input type="number" inputmode="numeric" required min="1" max="'+count+'" value="'+(Number(index)+1)+'" autofocus></label>'+
+    '<div class="actions"><button type="button">取消</button><button class="primary" value="move">移动</button></div></form>';
+  handle.closest("#editable").append(dialog);
+  const input=dialog.querySelector("input");
+  dialog.querySelector("button").onclick=()=>dialog.close();
+  dialog.onclose=()=>{
+    dialog.remove();
+    if(dialog.returnValue==="move"&&handle.isConnected)moveTableItem(axis,Number(index),input.valueAsNumber-1);
+  };
+  dialog.showModal();
+  input.select();
+}
+function bindReordering(grid){
+  let drag=null,marker=null;
+  function clearMarker(){
+    marker?.classList.remove("drop-before","drop-after");
+    marker=null;
+  }
+  function finish(){clearMarker();drag=null}
+  grid.querySelectorAll("[data-move]").forEach(handle=>{
+    const axis=handle.dataset.move,from=Number(handle.dataset.index);
+    const row=axis==="row";
+    handle.onclick=()=>choosePosition(handle,grid.querySelectorAll('[data-move="'+axis+'"]').length);
+    handle.onkeydown=e=>{
+      const delta=row?{ArrowUp:-1,ArrowDown:1}[e.key]:{ArrowLeft:-1,ArrowRight:1}[e.key];
+      if(!delta)return;
+      e.preventDefault();
+      moveTableItem(axis,from,from+delta);
+    };
+    handle.ondragstart=e=>{
+      drag={axis,from};
+      e.dataTransfer.effectAllowed="move";
+      e.dataTransfer.setData("application/x-panel-move",axis);
+    };
+    handle.ondragend=finish;
+  });
+  function targetIndex(target){
+    const cell=target.closest("td,th");
+    if(!cell)return -1;
+    if(drag.axis==="row")return cell.closest("tbody tr")?.sectionRowIndex??-1;
+    // Skip the row grip and the delete action.
+    return cell.cellIndex>0&&cell.cellIndex<grid.rows[0].cells.length-1?cell.cellIndex-1:-1;
+  }
+  grid.ondragover=e=>{
+    if(!drag)return;
+    e.preventDefault();
+    const to=targetIndex(e.target);
+    clearMarker();
+    if(to<0||to===drag.from){e.dataTransfer.dropEffect="none";return}
+    e.dataTransfer.dropEffect="move";
+    marker=drag.axis==="row"?grid.tBodies[0].rows[to]:grid.rows[0].cells[to+1];
+    marker.classList.add(to<drag.from?"drop-before":"drop-after");
+  };
+  grid.ondragleave=e=>{if(!grid.contains(e.relatedTarget))clearMarker()};
+  grid.ondrop=e=>{
+    if(!drag)return;
+    e.preventDefault();
+    const {axis,from}=drag,to=targetIndex(e.target);
+    finish();
+    moveTableItem(axis,from,to);
+  };
+}
 function editableTable(){
   const table=state.draft.table,el=document.getElementById("editable");
   const oldScroll=el.querySelector(".table-wrap")?.scrollLeft||0;
-  const minWidth=176+table.columns.length*152+84;
-  el.innerHTML='<div class="table-wrap" tabindex="0" aria-label="节点表格编辑区"><table class="editable" style="min-width:'+minWidth+'px"><colgroup><col style="width:176px">'+table.columns.map(()=>'<col>').join("")+'<col style="width:84px"></colgroup><thead><tr><th>节点名称</th>'+table.columns.map((c,i)=>'<th><div class="column-controls"><input aria-label="列名" data-col="'+i+'" value="'+esc(c)+'"><button type="button" class="danger" data-delete-col="'+i+'" title="删除列" aria-label="删除第 '+(i+1)+' 列">×</button></div></th>').join("")+'<th>操作</th></tr></thead><tbody>'+table.rows.map((row,i)=>'<tr><td><textarea rows="2" aria-label="节点名称" data-name="'+i+'">'+esc(row.name)+'</textarea></td>'+table.columns.map((_,j)=>'<td><textarea rows="2" aria-label="单元格" data-cell="'+i+','+j+'">'+esc(row.cells[j]||"")+'</textarea></td>').join("")+'<td><button type="button" class="danger" data-delete-row="'+i+'" title="删除行" aria-label="删除第 '+(i+1)+' 行">删除</button></td></tr>').join("")+'</tbody></table></div>';
+  const order=columnOrder(table);
+  const minWidth=48+176+table.columns.length*194+84;
+  const widths=order.map(c=>c===null?'<col style="width:176px">':'<col>').join("");
+  const headers=order.map((c,pos)=>{
+    const field=c===null?"节点名称":'<input aria-label="列名" data-col="'+c+'" value="'+esc(table.columns[c])+'">'+
+      '<button type="button" class="danger" data-delete-col="'+c+'" title="删除列" aria-label="删除第 '+(pos+1)+' 列">×</button>';
+    return '<th><div class="column-controls">'+moveHandle("col",pos,order.length)+field+'</div></th>';
+  }).join("");
+  const rows=table.rows.map((row,i)=>{
+    const cells=order.map(c=>c===null
+      ?'<td><textarea rows="2" aria-label="节点名称" data-name="'+i+'">'+esc(row.name)+'</textarea></td>'
+      :'<td><textarea rows="2" aria-label="单元格" data-cell="'+i+','+c+'">'+esc(row.cells[c])+'</textarea></td>').join("");
+    return '<tr><td>'+moveHandle("row",i,table.rows.length)+'</td>'+cells+
+      '<td><button type="button" class="danger" data-delete-row="'+i+'" title="删除行" aria-label="删除第 '+(i+1)+' 行">删除</button></td></tr>';
+  }).join("");
+  el.innerHTML='<div class="table-wrap" tabindex="0" aria-label="节点表格编辑区"><table class="editable" style="min-width:'+minWidth+'px">'+
+    '<colgroup><col style="width:48px">'+widths+'<col style="width:84px"></colgroup>'+
+    '<thead><tr><th aria-label="行排序"></th>'+headers+'<th>操作</th></tr></thead><tbody>'+rows+'</tbody></table></div>';
+  bindReordering(el.querySelector("table"));
   el.querySelector(".table-wrap").scrollLeft=oldScroll;
   el.querySelectorAll("[data-col]").forEach(i=>i.oninput=()=>{table.columns[Number(i.dataset.col)]=i.value;markDirty()});
   el.querySelectorAll("[data-name]").forEach(i=>i.oninput=()=>{table.rows[Number(i.dataset.name)].name=i.value;markDirty()});
   el.querySelectorAll("[data-cell]").forEach(i=>i.oninput=()=>{const [r,c]=i.dataset.cell.split(",").map(Number);table.rows[r].cells[c]=i.value;markDirty()});
-  el.querySelectorAll("[data-delete-col]").forEach(b=>b.onclick=()=>{const i=Number(b.dataset.deleteCol);if(!confirm("删除该列及其所有单元格？"))return;table.columns.splice(i,1);table.rows.forEach(r=>r.cells.splice(i,1));markDirty();editableTable()});
+  el.querySelectorAll("[data-delete-col]").forEach(b=>b.onclick=()=>{const i=Number(b.dataset.deleteCol);if(!confirm("删除该列及其所有单元格？"))return;if(i<table.nameColumnIndex)table.nameColumnIndex--;table.columns.splice(i,1);table.rows.forEach(r=>r.cells.splice(i,1));markDirty();editableTable()});
   el.querySelectorAll("[data-delete-row]").forEach(b=>b.onclick=()=>{if(!confirm("删除该行？"))return;table.rows.splice(Number(b.dataset.deleteRow),1);markDirty();editableTable()});
 }
 let savingEpoch=-1;
